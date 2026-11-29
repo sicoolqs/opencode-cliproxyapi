@@ -17,23 +17,25 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/catalog"
-	"opencode-go-cliproxyapi/internal/config"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/catalog"
+	"opencode-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 // ProviderID is the single provider key served by this plugin (FR-001).
 const ProviderID = "opencode-go"
 
-// pluginName / pluginVersion are reported in registration metadata.
+// pluginName / pluginVersion are reported in registration metadata. The name
+// covers both plans served by this plugin; ProviderID stays "opencode-go"
+// because the host keys credentials and quotas by that value.
 const (
-	pluginName    = "opencode-go-cliproxyapi"
-	pluginVersion = "0.2.2"
+	pluginName    = "opencode-cliproxyapi"
+	pluginVersion = "1.0.0"
 )
 
 // githubRepoURL satisfies the host's validPlugin gate (host.go
 // validPlugin rejects empty Metadata.GitHubRepository).
-const githubRepoURL = "https://github.com/massiveits/opencode-go-cliproxyapi"
+const githubRepoURL = "https://github.com/sicoolqs/opencode-cliproxyapi"
 
 // registerRefreshTimeout bounds ONLY the synchronous initial/reconfigure
 // refreshOnce so a slow catalog cannot block host startup/reconfigure for a
@@ -281,6 +283,11 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Name:        "allow-http",
 			Type:        pluginapi.ConfigFieldTypeBoolean,
 			Description: "Allow plain http:// URLs for local testing/mocking (default: false).",
+		},
+		{
+			Name:        "zen",
+			Type:        pluginapi.ConfigFieldTypeObject,
+			Description: "Pay-as-you-go (Zen) plan. `enabled: bool` (default false) registers the Zen catalog alongside Go and adds a Zen balance group to the quota card. Optional overrides: `base-url`, `catalog-url`, `chat-completions-url`, `messages-url`, `responses-url`, `google-url`, `balance-url`, `model-prefix`. Uses the same api-keys as Go.",
 		},
 	}
 }

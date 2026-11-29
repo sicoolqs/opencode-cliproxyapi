@@ -6,7 +6,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"net/http"
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/config"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,7 +90,7 @@ func TestQuotaValidation(t *testing.T) {
 		}
 	}
 	got, err := normalizeQuota([]byte(`{"usage":{"weekly":{"percent":12.5}}}`))
-	if err != nil || len(got.Groups[0].Buckets) != 1 || got.Groups[0].Buckets[0].RemainingFraction != 0.875 {
+	if err != nil || len(got.Buckets) != 1 || got.Buckets[0].RemainingFraction != 0.875 {
 		t.Fatal("partial/fractional response failed")
 	}
 }
@@ -146,5 +146,117 @@ func TestReadableAuthFilenameAtColdStartDoesNotDuplicate(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if string(after) != string(raw) {
 		t.Fatal("modified host metadata")
+	}
+}
+
+// TestZenBalanceNormalization pins the micro-cent conversion and the shape of
+// the Zen group. The upstream sends amounts as strings, and creditLimit may be
+// JSON null, so both cases are covered.
+func TestZenBalanceNormalization(t *testing.T) {
+	group, err := normalizeZenBalance([]byte(`{"billingMode":"prepaid","mode":"pay-as-you-go","balanceMicroCents":"999330794","creditLimitMicroCents":null,"availableMicroCents":"999330794"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group.DisplayName != "OpenCode Zen" || len(group.Buckets) != 1 {
+		t.Fatalf("unexpected group shape: %+v", group)
+	}
+	bucket := group.Buckets[0]
+	if bucket.Window != "balance" {
+		t.Fatalf("window = %q", bucket.Window)
+	}
+	// 999330794 micro-cents is $9.99330794; the balance must survive as money
+	// text because QuotaBucket has no numeric field for it.
+	if !strings.Contains(bucket.Description, "$9.99330794") {
+		t.Fatalf("balance missing from description: %q", bucket.Description)
+	}
+	if !strings.Contains(bucket.Description, "预付") || !strings.Contains(bucket.Description, "按量付费") {
+		t.Fatalf("billing labels missing: %q", bucket.Description)
+	}
+	// A prepaid balance has no ceiling, so the fraction stays full rather than
+	// inventing a percentage the host would render as a misleading bar.
+	if bucket.RemainingFraction != 1 {
+		t.Fatalf("fraction = %v, want 1", bucket.RemainingFraction)
+	}
+
+	// availableMicroCents absent: fall back to balanceMicroCents.
+	fallback, err := normalizeZenBalance([]byte(`{"balanceMicroCents":"500000000"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fallback.Buckets[0].Description, "$5") {
+		t.Fatalf("fallback balance wrong: %q", fallback.Buckets[0].Description)
+	}
+
+	for _, body := range []string{`{}`, `{"availableMicroCents":""}`, `{"availableMicroCents":"abc"}`, `not json`} {
+		if _, err := normalizeZenBalance([]byte(body)); err == nil {
+			t.Fatalf("invalid zen response accepted: %s", body)
+		}
+	}
+}
+
+// TestQuotaBothPlansInOneRefresh is the card contract: one credential refresh
+// returns BOTH groups, so a single button press updates Go meters and Zen
+// balance together.
+func TestQuotaBothPlansInOneRefresh(t *testing.T) {
+	var urls []string
+	f := &fakeCaller{responder: func(_ string, payload []byte) ([]byte, error) {
+		var req pluginapi.HTTPRequest
+		json.Unmarshal(payload, &req)
+		urls = append(urls, req.URL)
+		if req.Headers.Get("Authorization") != "Bearer selected" {
+			t.Fatal("wrong credential")
+		}
+		switch req.URL {
+		case "https://zen.test/balance":
+			return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"availableMicroCents":"250000000","billingMode":"prepaid","mode":"pay-as-you-go"}`)}), nil
+		case "https://go.test/usage":
+			return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"usage":{"rolling":{"percent":40}}}`)}), nil
+		}
+		t.Fatalf("unexpected URL %q", req.URL)
+		return nil, nil
+	}}
+	m := NewManager(NewHostBridge(f.call))
+	cfg := config.Config{BaseURL: "https://go.test", APIKeys: []config.APIKey{{Value: "x"}}}
+	cfg.Endpoints.Usage = "https://go.test/usage"
+	cfg.Zen = config.Zen{Enabled: true, BaseURL: "https://zen.test"}
+	cfg.Zen.Endpoints.Balance = "https://zen.test/balance"
+	m.cfg = cfg
+
+	body, _ := json.Marshal(pluginapi.QuotaFetchRequest{Provider: ProviderID, Attributes: map[string]string{"api_key": "selected"}})
+	var got pluginapi.QuotaFetchResponse
+	decodeResult(t, mustHandle(t, m, pluginabi.MethodQuotaFetch, body), &got)
+	if len(got.Groups) != 2 {
+		t.Fatalf("groups = %d, want 2", len(got.Groups))
+	}
+	if got.Groups[0].DisplayName != "OpenCode Go" || got.Groups[1].DisplayName != "OpenCode Zen" {
+		t.Fatalf("group order/names wrong: %q, %q", got.Groups[0].DisplayName, got.Groups[1].DisplayName)
+	}
+	if !strings.Contains(got.Groups[1].Buckets[0].Description, "$2.5") {
+		t.Fatalf("zen balance wrong: %q", got.Groups[1].Buckets[0].Description)
+	}
+}
+
+// TestQuotaZenFailureKeepsGoMeters: a Zen outage must not blank the Go card.
+func TestQuotaZenFailureKeepsGoMeters(t *testing.T) {
+	f := &fakeCaller{responder: func(_ string, payload []byte) ([]byte, error) {
+		var req pluginapi.HTTPRequest
+		json.Unmarshal(payload, &req)
+		if req.URL == "https://zen.test/balance" {
+			return hostOK(pluginapi.HTTPResponse{StatusCode: 503, Body: []byte("down")}), nil
+		}
+		return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"usage":{"rolling":{"percent":10}}}`)}), nil
+	}}
+	m := NewManager(NewHostBridge(f.call))
+	cfg := config.Config{BaseURL: "https://go.test", APIKeys: []config.APIKey{{Value: "x"}}}
+	cfg.Endpoints.Usage = "https://go.test/usage"
+	cfg.Zen = config.Zen{Enabled: true, BaseURL: "https://zen.test"}
+	cfg.Zen.Endpoints.Balance = "https://zen.test/balance"
+	m.cfg = cfg
+
+	body, _ := json.Marshal(pluginapi.QuotaFetchRequest{Provider: ProviderID, Attributes: map[string]string{"api_key": "selected"}})
+	var got pluginapi.QuotaFetchResponse
+	decodeResult(t, mustHandle(t, m, pluginabi.MethodQuotaFetch, body), &got)
+	if len(got.Groups) != 1 || got.Groups[0].DisplayName != "OpenCode Go" {
+		t.Fatalf("go meters lost on zen failure: %+v", got.Groups)
 	}
 }

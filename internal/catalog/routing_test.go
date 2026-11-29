@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/config"
 )
 
 // routeCfg builds a Console-shaped config with every protocol enabled.

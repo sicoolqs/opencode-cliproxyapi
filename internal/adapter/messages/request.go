@@ -7,9 +7,9 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/adapter/shared"
-	"opencode-go-cliproxyapi/internal/errclass"
-	"opencode-go-cliproxyapi/internal/thinking"
+	"opencode-cliproxyapi/internal/adapter/shared"
+	"opencode-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/thinking"
 )
 
 type anthropicBlock = map[string]any

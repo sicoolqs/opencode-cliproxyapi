@@ -15,9 +15,9 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/adapter/shared"
-	"opencode-go-cliproxyapi/internal/catalog"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/adapter/shared"
+	"opencode-cliproxyapi/internal/catalog"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 const (
@@ -2152,6 +2152,94 @@ func TestExecuteForwardsClientUserAgent(t *testing.T) {
 			headers := wire["headers"].(map[string]any)
 			if got := headers["User-Agent"].([]any)[0].(string); got != tc.want {
 				t.Fatalf("User-Agent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExecutorZenModelUsesZenEndpoint is the plan-routing contract at the
+// execution boundary: a model served by the Zen plan must send its inference
+// request to the Zen base, while the same upstream model on the Go plan goes
+// to the Go base.
+func TestExecutorZenModelUsesZenEndpoint(t *testing.T) {
+	zenCatalog := `{"data":[
+		{"id":"glm-5.3-flash","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/openai/v1"}}}
+	]}`
+	goCatalog := `{"data":[
+		{"id":"glm-5.3-flash","api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}}
+	]}`
+	cfgYAML := "api-keys:\n  - value: " + testKey + "\nzen:\n  enabled: true\n"
+
+	for _, tt := range []struct {
+		name       string
+		model      string
+		wantPrefix string
+	}{
+		{"go plan", "opencode-go/glm-5.3-flash", "https://opencode.ai/inference/go/"},
+		{"zen plan", "opencode-zen/glm-5.3-flash", "https://opencode.ai/inference/"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeCaller{responder: func(method string, payload []byte) ([]byte, error) {
+				if method != pluginabi.MethodHostHTTPDo {
+					return hostOK(map[string]any{}), nil
+				}
+				var wire map[string]any
+				_ = json.Unmarshal(payload, &wire)
+				url, _ := wire["url"].(string)
+				switch {
+				// Zen catalog is matched first: its path also contains
+				// "/inference/" but not "/inference/go/".
+				case strings.HasPrefix(url, "https://opencode.ai/inference/v1/models"):
+					return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(zenCatalog)}), nil
+				case strings.HasPrefix(url, "https://opencode.ai/inference/go/v1/models"):
+					return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(goCatalog)}), nil
+				case strings.HasSuffix(url, "/chat/completions"):
+					return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(ccResponseBody)}), nil
+				}
+				return hostOK(map[string]any{}), nil
+			}}
+			m := NewManager(NewHostBridge(f.call))
+			t.Cleanup(func() { _, _ = m.HandleCall("plugin.shutdown", nil) })
+			if _, err := m.HandleCall("plugin.register", lifecycleRequestBody(cfgYAML)); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+
+			body := execReqBody(tt.model, sourceFormatOpenAI, []byte(ccRequestBody), false)
+			raw, _ := m.HandleCall(pluginabi.MethodExecutorExecute, body)
+			var env struct {
+				OK    bool   `json:"ok"`
+				Error *struct{ Message string } `json:"error"`
+			}
+			_ = json.Unmarshal(raw, &env)
+			if !env.OK {
+				msg := ""
+				if env.Error != nil {
+					msg = env.Error.Message
+				}
+				t.Fatalf("execute failed for %s: %s", tt.model, msg)
+			}
+
+			// Find the inference call and assert its base.
+			var found bool
+			for _, call := range f.callsOf(pluginabi.MethodHostHTTPDo) {
+				var wire map[string]any
+				_ = json.Unmarshal(call.payload, &wire)
+				url, _ := wire["url"].(string)
+				if !strings.HasSuffix(url, "/chat/completions") {
+					continue
+				}
+				found = true
+				if !strings.HasPrefix(url, tt.wantPrefix) {
+					t.Fatalf("%s sent to %q, want prefix %q", tt.model, url, tt.wantPrefix)
+				}
+				// The shared model must not leak onto the other plan's base.
+				if tt.wantPrefix == "https://opencode.ai/inference/" &&
+					strings.Contains(url, "/inference/go/") {
+					t.Fatalf("zen model leaked onto the go base: %s", url)
+				}
+			}
+			if !found {
+				t.Fatal("no inference call recorded")
 			}
 		})
 	}

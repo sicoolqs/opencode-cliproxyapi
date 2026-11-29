@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"opencode-go-cliproxyapi/internal/adapter/shared"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/adapter/shared"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 type sseEvt struct {

@@ -21,7 +21,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/config"
 )
 
 // catalogBudgetFloor keeps an undersized max-response-bytes knob from
@@ -71,6 +71,11 @@ func routeFromString(s string) (Route, bool) {
 type ModelRecord struct {
 	PublicID    string
 	UpstreamID  string
+	// Plan is the billing plan this record is served from. A model present in
+	// both catalogs yields two records that differ only here (and in their
+	// PublicID prefix); the executor uses Plan to pick endpoints and label the
+	// upstream request.
+	Plan        config.Plan
 	DisplayName string
 	// Protocol is the compatibility field: the protocol used when no
 	// per-request routing applies (native when it has a transport).
@@ -215,6 +220,15 @@ var prefixRoutes = []struct {
 type Manager struct {
 	cfg    config.Config
 	client HostClient
+	// plan is the billing plan this manager's snapshot belongs to.
+	plan config.Plan
+	// zenRaw holds the decoded Zen catalog entries when cfg.Zen.Enabled. The
+	// two catalogs are fetched separately but published as ONE snapshot so a
+	// single lookup space serves both plans.
+	zenRaw []rawModel
+	// zenFetchedAt is set once the Zen catalog was refreshed successfully.
+	// Until then a Go-only snapshot is served (Zen is additive).
+	zenFetched bool
 
 	mu sync.Mutex
 	// raw retains the decoded upstream entries behind the current snapshot
@@ -270,9 +284,44 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 		// classified path instead of panicking inside Do.
 		return m.fail("host client unavailable")
 	}
+	entries, extra, err := m.fetch(ctx, apiKey, m.cfg.CatalogURL)
+	if err != nil {
+		return m.fail(err.Error())
+	}
+	// Zen is additive: a Zen failure must not blank a working Go catalog.
+	// Keep the last good Zen snapshot and report the failure instead.
+	var zenEntries []rawModel
+	var zenFailed string
+	if m.cfg.Zen.Enabled {
+		fetched, zenExtra, zenErr := m.fetch(ctx, apiKey, m.cfg.Zen.CatalogURL)
+		if zenErr != nil {
+			zenFailed = zenErr.Error()
+		} else {
+			zenEntries = fetched
+			extra = append(extra, zenExtra...)
+			m.mu.Lock()
+			m.zenFetched = true
+			m.mu.Unlock()
+		}
+	}
+	m.swapWith(entries, zenEntries, extra...)
+	if zenFailed != "" {
+		m.mu.Lock()
+		m.diags = append(m.diags, shapeDiagnostic(
+			fmt.Sprintf("catalog: zen catalog refresh failed (%s); impact: the previous zen snapshot keeps serving", zenFailed),
+			"zen-refresh-failed"))
+		m.mu.Unlock()
+		return fmt.Errorf("zen catalog refresh failed: %s", zenFailed)
+	}
+	return nil
+}
+
+// fetch retrieves and decodes one catalog document. A non-nil error carries a
+// secret-free category for the caller to classify.
+func (m *Manager) fetch(ctx context.Context, apiKey, catalogURL string) ([]rawModel, []Diagnostic, error) {
 	req := pluginapi.HTTPRequest{
 		Method: http.MethodGet,
-		URL:    m.cfg.CatalogURL,
+		URL:    catalogURL,
 		Headers: http.Header{
 			"Authorization": []string{"Bearer " + apiKey},
 			"Accept":        []string{"application/json"},
@@ -280,20 +329,20 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 	}
 	resp, err := m.client.Do(ctx, req)
 	if err != nil {
-		return m.fail("network error")
+		return nil, nil, fmt.Errorf("network error")
 	}
 	budget := max(m.cfg.MaxResponseBytes, catalogBudgetFloor)
 	if int64(len(resp.Body)) > budget {
-		return m.fail("response exceeds max-response-bytes")
+		return nil, nil, fmt.Errorf("response exceeds max-response-bytes")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return m.fail(fmt.Sprintf("http %d", resp.StatusCode))
+		return nil, nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	var env struct {
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(resp.Body, &env); err != nil {
-		return m.fail("invalid json")
+		return nil, nil, fmt.Errorf("invalid json")
 	}
 	var rawEntries []json.RawMessage
 	var extra []Diagnostic
@@ -305,7 +354,7 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 			`catalog: upstream catalog response missing "data" field; impact: the routable catalog was cleared until the next successful refresh`,
 			"catalog-cleared"))
 	} else if err := json.Unmarshal(env.Data, &rawEntries); err != nil {
-		return m.fail("invalid json")
+		return nil, nil, fmt.Errorf("invalid json")
 	}
 	entries := make([]rawModel, 0, len(rawEntries))
 	for _, raw := range rawEntries {
@@ -321,8 +370,7 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 		entry.Raw = append(json.RawMessage(nil), raw...)
 		entries = append(entries, entry)
 	}
-	m.swap(entries, extra...)
-	return nil
+	return entries, extra, nil
 }
 
 // fail applies the stale policy and returns the classified error.
@@ -343,21 +391,42 @@ func (m *Manager) fail(category string) error {
 // extraWarns are caller-supplied snapshot diagnostics (e.g. decode-level
 // shape-drift notices) recorded alongside the per-entry ones.
 func (m *Manager) swap(entries []rawModel, extra ...Diagnostic) {
-	models := make([]ModelRecord, 0, len(entries))
-	index := make(map[string]ModelRecord, len(entries)*2)
-	diags := append([]Diagnostic(nil), extra...)
-	seen := make(map[string]bool, len(entries))
+	m.swapWith(entries, nil, extra...)
+}
+
+// swapWith builds the snapshot from the Go catalog plus the Zen catalog.
+// Entries are resolved per plan so each record carries the endpoints, prefix
+// and overrides of its own plan.
+func (m *Manager) swapWith(entries, zenEntries []rawModel, extra ...Diagnostic) {
+	type entry struct {
+		raw  rawModel
+		plan config.Plan
+	}
+	all := make([]entry, 0, len(entries)+len(zenEntries))
 	for _, e := range entries {
+		all = append(all, entry{raw: e, plan: config.PlanGo})
+	}
+	for _, e := range zenEntries {
+		all = append(all, entry{raw: e, plan: config.PlanZen})
+	}
+	models := make([]ModelRecord, 0, len(all))
+	index := make(map[string]ModelRecord, len(all)*2)
+	diags := append([]Diagnostic(nil), extra...)
+	seen := make(map[string]bool, len(all))
+	for _, it := range all {
+		e, plan := it.raw, it.plan
 		if e.ID == "" {
 			diags = append(diags, missingIDDiagnostic())
 			continue
 		}
-		if seen[e.ID] {
+		// Duplicate detection is per plan: the same upstream ID appearing in
+		// both catalogs is intended (two routable records), not a duplicate.
+		if seen[string(plan)+"\x00"+e.ID] {
 			diags = append(diags, duplicateDiagnostic(e.ID))
 			continue
 		}
-		seen[e.ID] = true
-		route, endpoint, ok, diag := m.resolve(e)
+		seen[string(plan)+"\x00"+e.ID] = true
+		route, endpoint, ok, diag := m.resolve(e, plan)
 		if diag != nil && diag.Kind != DiagUnroutable {
 			diags = append(diags, *diag)
 		}
@@ -385,9 +454,14 @@ func (m *Manager) swap(entries []rawModel, extra ...Diagnostic) {
 				outputLimit = e.Limit.Output
 			}
 		}
+		publicID := config.PublicID(m.cfg, e.ID)
+		if plan == config.PlanZen {
+			publicID = config.ZenPublicID(m.cfg, e.ID)
+		}
 		rec := ModelRecord{
-			PublicID:           config.PublicID(m.cfg, e.ID),
+			PublicID:           publicID,
 			UpstreamID:         e.ID,
+			Plan:               plan,
 			DisplayName:        display,
 			Protocol:           route, // compatibility field; see NativeProtocol
 			NativeProtocol:     route,
@@ -405,7 +479,7 @@ func (m *Manager) swap(entries []rawModel, extra ...Diagnostic) {
 		// it. Protocol switches no longer hide models whose native protocol
 		// happens to be disabled: a Console text model remains reachable
 		// through the other APIs.
-		defaultProto, routable := firstUsable(m.cfg, rec)
+		defaultProto, routable := firstUsableFor(m.cfg, rec, plan)
 		if !routable {
 			reason := fmt.Sprintf(
 				"no usable upstream protocol (native %s; chat=%t messages=%t responses=%t)",
@@ -427,7 +501,7 @@ func (m *Manager) swap(entries []rawModel, extra ...Diagnostic) {
 			endpoint = defaultProto.EndpointPath()
 		}
 		rec.EndpointPath = endpoint
-		url, eErr := EndpointURL(m.cfg, rec, defaultProto)
+		url, eErr := EndpointURLFor(m.cfg, rec, defaultProto)
 		if eErr != nil {
 			diags = append(diags, unroutableDiagnostic(e.ID, rec.NativeProtocol, eErr.Message))
 			continue
@@ -446,14 +520,23 @@ func (m *Manager) swap(entries []rawModel, extra ...Diagnostic) {
 			diags = append(diags, collisionDiagnostic(e.ID, reason))
 			continue
 		}
-		if other, ok := index[rec.UpstreamID]; ok {
+		// A bare upstream ID belongs to the Go plan. A Zen record sharing that
+		// ID is NOT a collision: the model is already reachable through its Go
+		// record, and the Zen copy stays addressable by its prefixed ID.
+		// Rejecting it would silently drop the Zen route for every shared
+		// model. Any other clash still excludes the later record.
+		if other, ok := index[rec.UpstreamID]; ok && !(plan == config.PlanZen && other.Plan == config.PlanGo) {
 			reason := fmt.Sprintf("public id %q collides with upstream id %q", other.PublicID, rec.UpstreamID)
 			diags = append(diags, collisionDiagnostic(e.ID, reason))
 			continue
 		}
 		models = append(models, rec)
 		index[rec.PublicID] = rec
-		index[rec.UpstreamID] = rec
+		// Only the Go plan claims the bare upstream ID; Zen stays reachable
+		// through its prefix so a shared model resolves to Go by default.
+		if plan == config.PlanGo {
+			index[rec.UpstreamID] = rec
+		}
 	}
 	warns := make([]string, 0, len(diags))
 	unsup := make([]UnsupportedModel, 0, len(diags))
@@ -491,7 +574,9 @@ func (m *Manager) protocolEnabled(r Route) bool {
 // prefix) for catalogs that predate the api field. The returned diagnostic
 // is informational for overrides and unroutable for unsupported catalogs;
 // a nil diagnostic with ok=false means "no route determined".
-func (m *Manager) resolve(e rawModel) (Route, string, bool, *Diagnostic) {
+func (m *Manager) resolve(e rawModel, plan config.Plan) (Route, string, bool, *Diagnostic) {
+	// Route overrides are keyed by upstream ID and apply to both plans: an
+	// operator pinning a model to a protocol means that model everywhere.
 	if o, ok := m.cfg.RouteOverrides[e.ID]; ok {
 		// Spec 04 §5: an override MUST be visible in diagnostics. Load
 		// validation (spec 04 §6) guarantees a known protocol, so the

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/config"
 )
 
 // fetchLiveCatalog reads the production catalog anonymously. The plugin's

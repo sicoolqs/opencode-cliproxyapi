@@ -20,13 +20,13 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/adapter/chatcompletions"
-	"opencode-go-cliproxyapi/internal/adapter/messages"
-	"opencode-go-cliproxyapi/internal/adapter/responses"
-	"opencode-go-cliproxyapi/internal/adapter/shared"
-	"opencode-go-cliproxyapi/internal/catalog"
-	"opencode-go-cliproxyapi/internal/config"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/adapter/chatcompletions"
+	"opencode-cliproxyapi/internal/adapter/messages"
+	"opencode-cliproxyapi/internal/adapter/responses"
+	"opencode-cliproxyapi/internal/adapter/shared"
+	"opencode-cliproxyapi/internal/catalog"
+	"opencode-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 // executorRequest mirrors rpcExecutorRequest: the SDK embeds
@@ -37,6 +37,15 @@ import (
 type executorRequest struct {
 	pluginapi.ExecutorRequest
 	StreamID string `json:"stream_id,omitempty"`
+}
+
+// planOfRecord reports the record's billing plan, defaulting to Go for records
+// that predate the field (legacy construction and tests).
+func planOfRecord(rec catalog.ModelRecord) config.Plan {
+	if rec.Plan == config.PlanZen {
+		return config.PlanZen
+	}
+	return config.PlanGo
 }
 
 // resolvedExecution carries everything both execution paths need after
@@ -153,9 +162,12 @@ func (m *Manager) handleCountTokens(request []byte) ([]byte, error) {
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
-	base := strings.TrimRight(strings.TrimSpace(res.cfg.Endpoints.Messages), "/")
+	// count_tokens must follow the model's own plan: a Zen model counts
+	// against the Zen messages endpoint, not the Go one.
+	recPlan := planOfRecord(res.rec)
+	base := strings.TrimRight(strings.TrimSpace(res.cfg.EndpointsFor(recPlan).Messages), "/")
 	if base == "" {
-		base = strings.TrimRight(catalog.JoinUpstreamURL(res.cfg.BaseURL, "/v1/messages"), "/")
+		base = strings.TrimRight(catalog.JoinUpstreamURL(res.cfg.BaseFor(recPlan), "/v1/messages"), "/")
 	}
 	url := base + "/count_tokens"
 	timeout := res.cfg.RequestTimeout
@@ -213,7 +225,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 
 	url := decision.UpstreamURL
 	if url == "" {
-		url = catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+		url = catalog.JoinUpstreamURL(res.cfg.BaseFor(planOfRecord(res.rec)), res.rec.EndpointPath)
 	}
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, decision.UpstreamProtocol, url, len(res.cfg.APIKeys))
 	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
@@ -593,7 +605,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 
 	url := decision.UpstreamURL
 	if url == "" {
-		url = catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
+		url = catalog.JoinUpstreamURL(res.cfg.BaseFor(planOfRecord(res.rec)), res.rec.EndpointPath)
 	}
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
 	startTimeout := res.cfg.RequestTimeout

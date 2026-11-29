@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"opencode-go-cliproxyapi/internal/catalog"
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/catalog"
+	"opencode-cliproxyapi/internal/config"
 )
 
 type capturedLog struct {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 func TestToolResultPartsTextParity(t *testing.T) {

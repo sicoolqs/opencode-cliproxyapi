@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 // SSEFramer buffers SSE bytes across chunks and yields complete frames.

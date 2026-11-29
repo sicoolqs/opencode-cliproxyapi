@@ -11,8 +11,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/config"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 // countTokensResponder answers catalog, credential probes and the Anthropic

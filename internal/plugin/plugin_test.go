@@ -18,8 +18,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
-	"opencode-go-cliproxyapi/internal/catalog"
-	"opencode-go-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/catalog"
+	"opencode-cliproxyapi/internal/config"
 )
 
 // ---- test doubles -------------------------------------------------------
@@ -429,8 +429,8 @@ func TestRegisterSuccessPublishesModels(t *testing.T) {
 	if reg.SchemaVersion != pluginabi.SchemaVersion {
 		t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, pluginabi.SchemaVersion)
 	}
-	if reg.Metadata.Name != "opencode-go-cliproxyapi" || reg.Metadata.Version != pluginVersion ||
-		len(reg.Metadata.ConfigFields) != 18 {
+	if reg.Metadata.Name != "opencode-cliproxyapi" || reg.Metadata.Version != pluginVersion ||
+		len(reg.Metadata.ConfigFields) != 19 {
 		t.Fatalf("metadata wrong: %+v", reg.Metadata)
 	}
 	if !reg.Capabilities.ModelProvider || !reg.Capabilities.AuthProvider {
@@ -513,6 +513,7 @@ func TestRegistrationConfigFields(t *testing.T) {
 		{"request-timeout", pluginapi.ConfigFieldTypeString},
 		{"max-response-bytes", pluginapi.ConfigFieldTypeInteger},
 		{"allow-http", pluginapi.ConfigFieldTypeBoolean},
+		{"zen", pluginapi.ConfigFieldTypeObject},
 	}
 
 	if len(reg.Metadata.ConfigFields) != len(expectedFields) {

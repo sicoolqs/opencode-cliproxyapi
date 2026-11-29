@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 func TestRewriteModelID(t *testing.T) {

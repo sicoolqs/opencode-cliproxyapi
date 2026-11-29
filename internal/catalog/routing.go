@@ -5,8 +5,8 @@ import (
 	"net/url"
 	"strings"
 
-	"opencode-go-cliproxyapi/internal/config"
-	"opencode-go-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/errclass"
 )
 
 // RouteDecision is the per-request protocol choice. The catalog only
@@ -113,6 +113,12 @@ func usable(cfg config.Config, rec ModelRecord, p Route) bool {
 
 // firstUsable returns the first usable protocol in deterministic order.
 func firstUsable(cfg config.Config, rec ModelRecord) (Route, bool) {
+	return firstUsableFor(cfg, rec, planOf(rec))
+}
+
+// firstUsableFor is firstUsable with an explicit plan; catalog building uses
+// it before the record's Plan field is filled in.
+func firstUsableFor(cfg config.Config, rec ModelRecord, plan config.Plan) (Route, bool) {
 	if usable(cfg, rec, rec.NativeProtocol) {
 		return rec.NativeProtocol, true
 	}
@@ -122,6 +128,15 @@ func firstUsable(cfg config.Config, rec ModelRecord) (Route, bool) {
 		}
 	}
 	return "", false
+}
+
+// planOf reports the record's plan, defaulting to Go for records built before
+// the plan field existed (tests and legacy direct construction).
+func planOf(rec ModelRecord) config.Plan {
+	if rec.Plan == config.PlanZen {
+		return config.PlanZen
+	}
+	return config.PlanGo
 }
 
 // ResolveRoute applies the routing policy for one request:
@@ -223,7 +238,7 @@ func ResolveRoute(cfg config.Config, rec ModelRecord, client Route) (RouteDecisi
 
 // finishDecision fills the resolved target and endpoint URL.
 func finishDecision(cfg config.Config, rec ModelRecord, d RouteDecision, target Route, reason string) (RouteDecision, *errclass.Error) {
-	url, eErr := EndpointURL(cfg, rec, target)
+	url, eErr := EndpointURLFor(cfg, rec, target)
 	if eErr != nil {
 		return d, eErr
 	}
@@ -234,18 +249,27 @@ func finishDecision(cfg config.Config, rec ModelRecord, d RouteDecision, target 
 	return d, nil
 }
 
-// EndpointURL resolves the full upstream URL for a target protocol. A route
-// override supplies a path joined onto the configured base; otherwise the
-// per-protocol endpoint applies.
+// EndpointURL resolves the full upstream URL for a target protocol using the
+// record's own plan.
 func EndpointURL(cfg config.Config, rec ModelRecord, target Route) (string, *errclass.Error) {
+	return EndpointURLFor(cfg, rec, target)
+}
+
+// EndpointURLFor resolves the full upstream URL for a target protocol on an
+// explicit plan. A route override supplies a path joined onto that plan's
+// base; otherwise the plan's per-protocol endpoint applies.
+func EndpointURLFor(cfg config.Config, rec ModelRecord, target Route) (string, *errclass.Error) {
+	plan := planOf(rec)
+	base := cfg.BaseFor(plan)
+	endpoints := cfg.EndpointsFor(plan)
 	if override, ok := cfg.RouteOverrides[rec.UpstreamID]; ok && override.Endpoint != "" {
 		// Legacy direct construction has no base to join onto: use the path
 		// verbatim. Config.Load always supplies a base.
-		if cfg.BaseURL == "" {
+		if base == "" {
 			return override.Endpoint, nil
 		}
-		url := joinOverride(cfg, override.Endpoint)
-		if urlEscapesBase(cfg.BaseURL, url) {
+		url := joinBase(base, override.Endpoint)
+		if urlEscapesBase(base, url) {
 			return "", &errclass.Error{
 				Class:   errclass.ClassUnsupported,
 				Message: "resolved endpoint escapes the configured upstream host",
@@ -255,36 +279,36 @@ func EndpointURL(cfg config.Config, rec ModelRecord, target Route) (string, *err
 	}
 	switch target {
 	case RouteChatCompletions:
-		if cfg.Endpoints.ChatCompletions != "" {
-			return cfg.Endpoints.ChatCompletions, nil
+		if endpoints.ChatCompletions != "" {
+			return endpoints.ChatCompletions, nil
 		}
 	case RouteMessages:
-		if cfg.Endpoints.Messages != "" {
-			return cfg.Endpoints.Messages, nil
+		if endpoints.Messages != "" {
+			return endpoints.Messages, nil
 		}
 	case RouteResponses:
-		if cfg.Endpoints.Responses != "" {
-			return cfg.Endpoints.Responses, nil
+		if endpoints.Responses != "" {
+			return endpoints.Responses, nil
 		}
 	case RouteGoogle:
-		if cfg.Endpoints.Google != "" {
-			return strings.TrimRight(cfg.Endpoints.Google, "/") + "/models/" + rec.UpstreamID + ":generateContent", nil
+		if endpoints.Google != "" {
+			return strings.TrimRight(endpoints.Google, "/") + "/models/" + rec.UpstreamID + ":generateContent", nil
 		}
 	}
 	// Legacy direct construction without endpoints: leave the URL empty so
-	// the executor falls back to JoinUpstreamURL(BaseURL, EndpointPath).
+	// the executor falls back to JoinUpstreamURL(base, EndpointPath).
 	// Configs loaded through config.Load always carry endpoints.
-	if cfg.BaseURL == "" {
+	if base == "" {
 		return "", nil
 	}
-	return JoinUpstreamURL(cfg.BaseURL, target.EndpointPath()), nil
+	return JoinUpstreamURL(base, target.EndpointPath()), nil
 }
 
-// joinOverride appends an override path to the configured base using the
-// legacy rule: a leading /v1 is dropped because the base already carries the
-// version segment (default base .../inference/go, legacy .../zen/go/v1).
-func joinOverride(cfg config.Config, path string) string {
-	return strings.TrimSuffix(cfg.BaseURL, "/") + strings.TrimPrefix(path, "/v1")
+// joinBase appends an override path to the configured base using the legacy
+// rule: a leading /v1 is dropped because the base already carries the version
+// segment (default base .../inference/go, legacy .../zen/go/v1).
+func joinBase(base, path string) string {
+	return strings.TrimSuffix(base, "/") + strings.TrimPrefix(path, "/v1")
 }
 
 // urlEscapesBase reports whether fullURL leaves the configured base's

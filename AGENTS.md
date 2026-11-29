@@ -61,6 +61,19 @@ $text = [System.Text.Encoding]::ASCII.GetString($bytes)
 
 历史教训仅作参考：早期曾因 Git Credential Manager 报 `ServicePointManager 不支持具有 https 方案的代理` 而需要临时覆盖代理；当前环境下直接沿用现有环境变量推送即可成功（凭证已缓存，GCM 不再触发该问题）。若未来推送再次报该错误，再考虑临时覆盖方案。
 
+## 双计划模型（Go + Zen）
+
+插件（自 v1.0.0 起名为 `opencode-cliproxyapi`）在一个 provider 下同时服务两个 OpenCode 计划。**provider ID 恒为 `opencode-go`**，改名只影响插件名与产物文件名，不涉及凭证、配额与路由的键。
+
+- **共用钥匙**：官方明确 "The same API key works for both OpenCode Go and OpenCode Zen"。实测同一把 `oc_sk_` key 可同时访问 `/console/api/v1/models`（返回 `opencode` 45 个 + `opencode-go` 19 个）、`/inference/go/v1/models`、`/inference/v1/models`。因此**不要**为 Zen 单独配置 key。
+- **两个基址**：Go 是 `https://opencode.ai/inference/go`，Zen 是 `https://opencode.ai/inference`（无 `/go` 段）。`config.Plan` + `Config.EndpointsFor(plan)` / `BaseFor(plan)` 是唯一取址入口；新增端点时必须同时补两种 plan。
+- **模型命名**：Go 用 `opencode-go/<id>`，Zen 用 `opencode-zen/<id>`。交集模型（实测 10 个：`glm-5.3-flash`、`deepseek-v4.1-flash` 等）注册**两条记录**，靠 `ModelRecord.Plan` 区分。裸 ID 只在 Go plan 下占索引槽；Zen 记录不占用裸 ID，这是「裸 ID 默认走 Go」的实现方式，也是避免交集模型丢弃 Zen 路由的关键（见 `swapWith` 的碰撞分支注释）。
+- **配额单卡片双分组**：一个凭证只对应一张卡片，`FetchQuota` 同时请求 Go `/usage` 与 Zen `/console/api/billing/status`，返回两个 `QuotaGroup`（`OpenCode Go` + `OpenCode Zen`）。两条腿**失败隔离**：Zen 失败保留 Go 分组，反之亦然，仅在两者都失败时才报错。Zen 余额是 micro-cents 金额，`QuotaBucket` 无货币字段，因此以文本形式放进 `Description`，`RemainingFraction` 固定 1（预付余额没有固定上限，编造百分比会让宿主画出误导性进度条）。
+- **Zen 无 `/usage`**：`/inference/v1/usage` 实测 404，Zen 只有余额接口，不存在百分比窗口。不要为 Zen 伪造窗口数据。
+- **目录刷新隔离**：Go 目录失败按原有 stale 策略处理；Zen 目录失败只追加一条诊断并保留上一份 Zen 快照，**不得**清空 Go 目录。
+- **协议自适应对两个 plan 等价**：`ResolveRoute` / `firstUsableFor` / `EndpointURLFor` 都以记录的 plan 取端点，Zen 模型同样遵守 `routing.mode` 与 `route-overrides`。改动路由逻辑时必须两条腿都验证（`TestExecutorZenModelUsesZenEndpoint`）。
+- **向后兼容**：未配置 `zen:` 段时 `config.Zen` 的 `Enabled` 为 false，只拉 Go 目录，行为与 v0.2.x 一致。
+
 ## 凭证生命周期约定
 
 OpenCode Go 的 Key 是**静态 Key，没有刷新/续期接口**。因此凭证策略固定为「校验 + 隔离 + 平滑轮换」，**不要伪造 OAuth 续期或向上游发刷新请求**。

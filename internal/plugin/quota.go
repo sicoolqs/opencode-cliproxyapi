@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,9 +16,24 @@ import (
 type quotaUpstreamWindow struct {
 	Percent  *float64 `json:"percent"`
 	ResetsAt string   `json:"resetsAt"`
+	Status   string   `json:"status"`
+}
+
+// zenBillingResponse is the pay-as-you-go balance document. Amounts arrive as
+// strings in micro-cents (1/1,000,000 cent); creditLimitMicroCents is null when
+// the workspace has no credit line.
+type zenBillingResponse struct {
+	BillingMode           string  `json:"billingMode"`
+	Mode                  string  `json:"mode"`
+	BalanceMicroCents     *string `json:"balanceMicroCents"`
+	CreditLimitMicroCents *string `json:"creditLimitMicroCents"`
+	AvailableMicroCents   *string `json:"availableMicroCents"`
 }
 
 // FetchQuota uses the credential selected by the host, never a default config key.
+// One credential backs one auth card, so the response carries BOTH plans as
+// separate groups: a single refresh updates the Go meters and the Zen balance
+// together.
 func (m *Manager) FetchQuota(ctx context.Context, req pluginapi.QuotaFetchRequest) (pluginapi.QuotaFetchResponse, error) {
 	empty := pluginapi.QuotaFetchResponse{}
 	if req.Provider != ProviderID {
@@ -28,7 +44,9 @@ func (m *Manager) FetchQuota(ctx context.Context, req pluginapi.QuotaFetchReques
 		return empty, fmt.Errorf("quota credential has no API key")
 	}
 	m.mu.RLock()
-	usageURL, timeout := m.cfg.Endpoints.Usage, m.cfg.RequestTimeout
+	usageURL, zenEnabled := m.cfg.Endpoints.Usage, m.cfg.Zen.Enabled
+	zenURL := m.cfg.Zen.Endpoints.Balance
+	timeout := m.cfg.RequestTimeout
 	baseURL := m.cfg.BaseURL
 	m.mu.RUnlock()
 	if m.bridge == nil {
@@ -44,19 +62,59 @@ func (m *Manager) FetchQuota(ctx context.Context, req pluginapi.QuotaFetchReques
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodGet, URL: usageURL, Headers: http.Header{"Authorization": {"Bearer " + key}, "Accept": {"application/json"}}})
-	if err != nil || resp.StatusCode != http.StatusOK {
+
+	goGroup, goErr := m.fetchGoQuota(ctx, usageURL, key)
+	var zenGroup *pluginapi.QuotaGroup
+	var zenErr error
+	if zenEnabled && zenURL != "" {
+		zenGroup, zenErr = m.fetchZenQuota(ctx, zenURL, key)
+	}
+	groups := make([]pluginapi.QuotaGroup, 0, 2)
+	if goErr == nil && goGroup != nil {
+		groups = append(groups, *goGroup)
+	}
+	if zenErr == nil && zenGroup != nil {
+		groups = append(groups, *zenGroup)
+	}
+	if len(groups) == 0 {
+		// Both legs failed (or Zen is disabled and Go failed): surface a single
+		// upstream failure so the card shows an error instead of an empty body.
 		return empty, fmt.Errorf("quota upstream request failed")
 	}
-	return normalizeQuota(resp.Body)
+	return pluginapi.QuotaFetchResponse{Groups: groups}, nil
 }
 
-func normalizeQuota(body []byte) (pluginapi.QuotaFetchResponse, error) {
+// fetchGoQuota reads the subscription usage meters (rolling/weekly/monthly).
+func (m *Manager) fetchGoQuota(ctx context.Context, url, key string) (*pluginapi.QuotaGroup, error) {
+	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodGet, URL: url, Headers: http.Header{"Authorization": {"Bearer " + key}, "Accept": {"application/json"}}})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("go usage request failed")
+	}
+	group, errNorm := normalizeQuota(resp.Body)
+	if errNorm != nil {
+		return nil, errNorm
+	}
+	return &group, nil
+}
+
+// fetchZenQuota reads the pay-as-you-go balance. The upstream returns billing
+// status (micro-cents), not percentage windows, so it maps to a single bucket.
+func (m *Manager) fetchZenQuota(ctx context.Context, url, key string) (*pluginapi.QuotaGroup, error) {
+	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodGet, URL: url, Headers: http.Header{"Authorization": {"Bearer " + key}, "Accept": {"application/json"}}})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("zen balance request failed")
+	}
+	return normalizeZenBalance(resp.Body)
+}
+
+// normalizeQuota converts the Go usage document into one group of three
+// percentage buckets.
+func normalizeQuota(body []byte) (pluginapi.QuotaGroup, error) {
 	var decoded struct {
 		Usage map[string]quotaUpstreamWindow `json:"usage"`
 	}
 	if json.Unmarshal(body, &decoded) != nil {
-		return pluginapi.QuotaFetchResponse{}, fmt.Errorf("quota response invalid")
+		return pluginapi.QuotaGroup{}, fmt.Errorf("quota response invalid")
 	}
 	buckets := []pluginapi.QuotaBucket{}
 	for _, name := range []string{"rolling", "weekly", "monthly"} {
@@ -66,20 +124,109 @@ func normalizeQuota(body []byte) (pluginapi.QuotaFetchResponse, error) {
 		}
 		percent := *window.Percent
 		if math.IsNaN(percent) || math.IsInf(percent, 0) || percent < 0 || percent > 100 {
-			return pluginapi.QuotaFetchResponse{}, fmt.Errorf("quota percentage invalid")
+			return pluginapi.QuotaGroup{}, fmt.Errorf("quota percentage invalid")
 		}
 		reset := ""
 		if window.ResetsAt != "" {
 			parsed, err := time.Parse(time.RFC3339Nano, window.ResetsAt)
 			if err != nil {
-				return pluginapi.QuotaFetchResponse{}, fmt.Errorf("quota reset time invalid")
+				return pluginapi.QuotaGroup{}, fmt.Errorf("quota reset time invalid")
 			}
 			reset = parsed.UTC().Format(time.RFC3339Nano)
 		}
 		buckets = append(buckets, pluginapi.QuotaBucket{Window: name, RemainingFraction: 1 - percent/100, ResetTime: reset})
 	}
 	if len(buckets) == 0 {
-		return pluginapi.QuotaFetchResponse{}, fmt.Errorf("quota response has no readings")
+		return pluginapi.QuotaGroup{}, fmt.Errorf("quota response has no readings")
 	}
-	return pluginapi.QuotaFetchResponse{Subscription: &pluginapi.QuotaSubscription{Plan: "Go"}, Groups: []pluginapi.QuotaGroup{{DisplayName: "OpenCode Go", Buckets: buckets}}}, nil
+	return pluginapi.QuotaGroup{DisplayName: "OpenCode Go", Buckets: buckets}, nil
+}
+
+// normalizeZenBalance converts the billing status document into a single
+// "balance" bucket. QuotaBucket carries no money field, so the remaining
+// amount rides in Description while RemainingFraction stays at 1: a prepaid
+// balance has no fixed ceiling to take a percentage of, and inventing one
+// would make the host render a misleading bar.
+func normalizeZenBalance(body []byte) (*pluginapi.QuotaGroup, error) {
+	var parsed zenBillingResponse
+	if json.Unmarshal(body, &parsed) != nil {
+		return nil, fmt.Errorf("zen billing response invalid")
+	}
+	available := parsed.AvailableMicroCents
+	if available == nil || strings.TrimSpace(*available) == "" {
+		available = parsed.BalanceMicroCents
+	}
+	if available == nil || strings.TrimSpace(*available) == "" {
+		return nil, fmt.Errorf("zen billing response has no balance")
+	}
+	balance, errFormat := formatUSDMicroCents(*available)
+	if errFormat != nil {
+		return nil, errFormat
+	}
+	parts := []string{"余额 " + balance}
+	if label := billingLabel(parsed.BillingMode, parsed.Mode); label != "" {
+		parts = append(parts, label)
+	}
+	if parsed.BalanceMicroCents != nil && *parsed.BalanceMicroCents != *available {
+		if total, errBalance := formatUSDMicroCents(*parsed.BalanceMicroCents); errBalance == nil {
+			parts = append(parts, "账户余额 "+total)
+		}
+	}
+	if parsed.CreditLimitMicroCents != nil && strings.TrimSpace(*parsed.CreditLimitMicroCents) != "" {
+		if credit, errCredit := formatUSDMicroCents(*parsed.CreditLimitMicroCents); errCredit == nil {
+			parts = append(parts, "信用额度 "+credit)
+		}
+	}
+	return &pluginapi.QuotaGroup{
+		DisplayName: "OpenCode Zen",
+		Buckets: []pluginapi.QuotaBucket{{
+			Window:            "balance",
+			RemainingFraction: 1,
+			Description:       strings.Join(parts, " · "),
+		}},
+	}, nil
+}
+
+// billingLabel renders the billing mode for display; unknown values pass
+// through unchanged so a new upstream mode is visible rather than hidden.
+func billingLabel(billingMode, mode string) string {
+	labels := make([]string, 0, 2)
+	switch strings.ToLower(strings.TrimSpace(billingMode)) {
+	case "":
+	case "prepaid":
+		labels = append(labels, "预付")
+	case "postpaid":
+		labels = append(labels, "后付")
+	default:
+		labels = append(labels, strings.TrimSpace(billingMode))
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "":
+	case "pay-as-you-go":
+		labels = append(labels, "按量付费")
+	default:
+		labels = append(labels, strings.TrimSpace(mode))
+	}
+	return strings.Join(labels, " · ")
+}
+
+// formatUSDMicroCents renders micro-cents as dollars. 999330794 → "$9.99330794
+// "; trailing zeros are trimmed so a round balance reads "$10".
+func formatUSDMicroCents(value string) (string, error) {
+	amount, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("zen balance value invalid")
+	}
+	sign := ""
+	if amount < 0 {
+		sign = "-"
+		amount = -amount
+	}
+	whole := amount / 100000000
+	fraction := amount % 100000000
+	if fraction == 0 {
+		return fmt.Sprintf("%s$%d", sign, whole), nil
+	}
+	return fmt.Sprintf("%s$%d.%s", sign, whole,
+		strings.TrimRight(fmt.Sprintf("%08d", fraction), "0")), nil
 }

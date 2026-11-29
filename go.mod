@@ -1,4 +1,4 @@
-module opencode-go-cliproxyapi
+module opencode-cliproxyapi
 
 go 1.26.10
 

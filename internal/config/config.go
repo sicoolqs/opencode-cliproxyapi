@@ -13,9 +13,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Defaults (spec 04 §2/§4). The Go plan is served from the Console
-// inference gateway; the legacy /zen/go/v1 base URL remains available
-// through an explicit base-url setting.
+// Plan selects which OpenCode product the inference endpoints target. One API
+// key covers both: the Go subscription and the pay-as-you-go (Zen) balance
+// share a workspace, so the same key serves either base URL.
+type Plan string
+
+const (
+	// PlanGo is the fixed-fee subscription: https://opencode.ai/inference/go
+	PlanGo Plan = "go"
+	// PlanZen is the pay-as-you-go balance (formerly "OpenCode Zen", now
+	// documented as OpenCode Models/Console): https://opencode.ai/inference
+	PlanZen Plan = "zen"
+)
+
+// Valid reports whether p is a plan this plugin serves.
+func (p Plan) Valid() bool { return p == PlanGo || p == PlanZen }
+
+// Defaults (spec 04 §2/§4). Both plans are served from the Console inference
+// gateway under different prefixes; the legacy /zen/go/v1 base URL remains
+// available through an explicit base-url setting.
 const (
 	DefaultAPIBase            = "https://opencode.ai/inference/go"
 	DefaultCatalogURL         = "https://opencode.ai/inference/go/v1/models"
@@ -23,17 +39,32 @@ const (
 	DefaultResponsesURL       = "https://opencode.ai/inference/go/openai/v1/responses"
 	DefaultMessagesURL        = "https://opencode.ai/inference/go/anthropic/v1/messages"
 	DefaultGoogleBaseURL      = "https://opencode.ai/inference/go/google/v1beta"
-	// DefaultUsageURL stays on the legacy host: the Console docs do not
-	// document a usage endpoint, and both hosts answer /usage identically
-	// (verified 401 unauthenticated). Per the migration rule the existing
-	// verified endpoint is preserved rather than guessed from URL patterns.
+	// DefaultUsageURL stays on the legacy host: the Console docs document
+	// /inference/go/v1/usage, and the legacy host answers it identically.
+	// Per the migration rule the original verified endpoint is preserved
+	// rather than guessed from URL patterns.
 	DefaultUsageURL         = "https://opencode.ai/zen/go/v1/usage"
 	DefaultModelPrefix      = "opencode-go"
+	DefaultZenModelPrefix   = "opencode-zen"
 	DefaultRefreshInterval  = 15 * time.Minute
 	DefaultRequestTimeout   = 5 * time.Minute
 	DefaultMaxResponseBytes = int64(67108864) // 64 MiB
 	// DefaultAPIKeysFilePoll is the cadence for re-reading api-keys-file.
 	DefaultAPIKeysFilePoll = time.Minute
+
+	// Zen endpoints. The pay-as-you-go plan has no /go segment, and its
+	// balance is served by the Console billing API rather than a /usage
+	// route (verified: /inference/v1/usage is 404, /console/api/billing/status
+	// returns availableMicroCents).
+	DefaultZenAPIBase            = "https://opencode.ai/inference"
+	DefaultZenCatalogURL         = "https://opencode.ai/inference/v1/models"
+	DefaultZenChatCompletionsURL = "https://opencode.ai/inference/openai/v1/chat/completions"
+	DefaultZenResponsesURL       = "https://opencode.ai/inference/openai/v1/responses"
+	DefaultZenMessagesURL        = "https://opencode.ai/inference/anthropic/v1/messages"
+	DefaultZenGoogleBaseURL      = "https://opencode.ai/inference/google/v1beta"
+	// DefaultZenBalanceURL is the account balance endpoint. It returns
+	// billing status (availableMicroCents), not usage windows.
+	DefaultZenBalanceURL = "https://opencode.ai/console/api/billing/status"
 )
 
 // Endpoints holds the per-protocol upstream URLs. Each protocol has its own
@@ -47,7 +78,27 @@ type Endpoints struct {
 	// Google is the generateContent base; the model path is appended per
 	// request (.../models/<model>:generateContent).
 	Google string
-	Usage  string
+	// Usage is the Go subscription usage endpoint: three percent meters
+	// (rolling/weekly/monthly).
+	Usage string
+	// Balance is the pay-as-you-go (Zen) account balance endpoint. It shares
+	// no shape with Usage: the upstream returns billing status in
+	// micro-cents, not window percentages.
+	Balance string
+}
+
+// Zen is the pay-as-you-go endpoint set. It is configured independently of the
+// Go set because the two plans live under different base URLs and expose
+// different catalogs.
+type Zen struct {
+	// Enabled reports whether Zen models are registered and served.
+	Enabled bool
+	// BaseURL is the join base for route overrides.
+	BaseURL string
+	// CatalogURL lists the Zen model catalog (/inference/v1/models).
+	CatalogURL  string
+	Endpoints   Endpoints
+	ModelPrefix ModelPrefix
 }
 
 // ModelPrefix controls the client-facing model ID prefix.
@@ -127,6 +178,9 @@ type Config struct {
 	AllowHTTP        bool
 	RequestTimeout   time.Duration
 	MaxResponseBytes int64
+	// Zen is the pay-as-you-go plan. When disabled, only Go models are
+	// registered and the quota card shows Go meters alone.
+	Zen Zen
 }
 
 // rawConfig mirrors the YAML shape; pointer fields distinguish "unset"
@@ -151,6 +205,22 @@ type rawConfig struct {
 	AllowHTTP          bool                     `yaml:"allow-http"`
 	RequestTimeout     *string                  `yaml:"request-timeout"`
 	MaxResponseBytes   *int64                   `yaml:"max-response-bytes"`
+	Zen                *rawZen                  `yaml:"zen"`
+}
+
+// rawZen mirrors the optional zen: block. When the block is absent Zen stays
+// disabled so existing deployments keep serving Go only.
+type rawZen struct {
+	Enabled            *bool                    `yaml:"enabled"`
+	BaseURL            *string                  `yaml:"base-url"`
+	CatalogURL         *string                  `yaml:"catalog-url"`
+	ChatCompletionsURL *string                  `yaml:"chat-completions-url"`
+	MessagesURL        *string                  `yaml:"messages-url"`
+	ResponsesURL       *string                  `yaml:"responses-url"`
+	GoogleURL          *string                  `yaml:"google-url"`
+	BalanceURL         *string                  `yaml:"balance-url"`
+	ModelPrefix        *rawPrefix               `yaml:"model-prefix"`
+	RouteOverrides     map[string]RouteOverride `yaml:"route-overrides"`
 }
 
 type rawPrefix struct {
@@ -296,6 +366,9 @@ func Load(yamlBytes []byte) (Config, error) {
 	trimOverride(&c.Endpoints.Responses, raw.ResponsesURL)
 	trimOverride(&c.Endpoints.Google, raw.GoogleURL)
 	trimOverride(&c.Endpoints.Usage, raw.UsageURL)
+	// Zen layout is always populated so validation can reject a bad URL even
+	// while the plan stays disabled; Enabled alone decides registration.
+	c.Zen = defaultZen(raw.Zen)
 	if err := c.validate(); err != nil {
 		return Config{}, err
 	}
@@ -307,6 +380,53 @@ func Load(yamlBytes []byte) (Config, error) {
 // of doubled.
 func joinLegacy(base, path string) string {
 	return strings.TrimSuffix(base, "/") + strings.TrimPrefix(path, "/v1")
+}
+
+// defaultZen expands the optional zen: block into a fully-populated endpoint
+// set. A nil block disables Zen entirely so pre-existing configs keep their
+// Go-only behavior.
+func defaultZen(raw *rawZen) Zen {
+	z := Zen{
+		BaseURL:     DefaultZenAPIBase,
+		CatalogURL:  DefaultZenCatalogURL,
+		ModelPrefix: ModelPrefix{Enabled: false, Value: DefaultZenModelPrefix},
+		Endpoints: Endpoints{
+			ChatCompletions: DefaultZenChatCompletionsURL,
+			Messages:        DefaultZenMessagesURL,
+			Responses:       DefaultZenResponsesURL,
+			Google:          DefaultZenGoogleBaseURL,
+			Balance:         DefaultZenBalanceURL,
+		},
+	}
+	if raw == nil {
+		return z
+	}
+	z.Enabled = orDefault(raw.Enabled, true)
+	if raw.BaseURL != nil {
+		z.BaseURL = strings.TrimRight(*raw.BaseURL, "/")
+		// A custom zen base mirrors the legacy layout: endpoints are derived
+		// from it unless individually overridden below.
+		z.CatalogURL = joinLegacy(z.BaseURL, "/v1/models")
+		z.Endpoints = Endpoints{
+			ChatCompletions: joinLegacy(z.BaseURL, "/v1/chat/completions"),
+			Messages:        joinLegacy(z.BaseURL, "/v1/messages"),
+			Responses:       joinLegacy(z.BaseURL, "/v1/responses"),
+			Balance:         DefaultZenBalanceURL,
+		}
+	}
+	if raw.ModelPrefix != nil {
+		z.ModelPrefix = ModelPrefix{
+			Enabled: orDefault(raw.ModelPrefix.Enabled, true),
+			Value:   orDefault(raw.ModelPrefix.Value, DefaultZenModelPrefix),
+		}
+	}
+	trimOverride(&z.CatalogURL, raw.CatalogURL)
+	trimOverride(&z.Endpoints.ChatCompletions, raw.ChatCompletionsURL)
+	trimOverride(&z.Endpoints.Messages, raw.MessagesURL)
+	trimOverride(&z.Endpoints.Responses, raw.ResponsesURL)
+	trimOverride(&z.Endpoints.Google, raw.GoogleURL)
+	trimOverride(&z.Endpoints.Balance, raw.BalanceURL)
+	return z
 }
 
 // trimOverride applies an explicit URL override, trimming trailing slashes
@@ -323,6 +443,50 @@ func PublicID(c Config, upstreamID string) string {
 		return c.ModelPrefix.Value + "/" + upstreamID
 	}
 	return upstreamID
+}
+
+// ZenPublicID returns the client-facing ID for a Zen-plan model. Zen records
+// always carry their own prefix so a model present in both catalogs stays
+// addressable twice (opencode-go/x routes to Go, opencode-zen/x to Zen).
+func ZenPublicID(c Config, upstreamID string) string {
+	prefix := c.Zen.ModelPrefix
+	if prefix.Enabled {
+		return prefix.Value + "/" + upstreamID
+	}
+	// Zen entries must never collapse onto a Go ID: without a prefix the Go
+	// record would win the index slot and the Zen route would be unreachable.
+	return DefaultZenModelPrefix + "/" + upstreamID
+}
+
+// PrefixFor returns the client-facing prefix for p, or "" when the plan's
+// prefix is disabled.
+func (c Config) PrefixFor(p Plan) string {
+	if p == PlanZen {
+		if c.Zen.ModelPrefix.Enabled {
+			return c.Zen.ModelPrefix.Value
+		}
+		return ""
+	}
+	if c.ModelPrefix.Enabled {
+		return c.ModelPrefix.Value
+	}
+	return ""
+}
+
+// BaseFor returns the join base used by route overrides for p.
+func (c Config) BaseFor(p Plan) string {
+	if p == PlanZen {
+		return c.Zen.BaseURL
+	}
+	return c.BaseURL
+}
+
+// EndpointsFor returns the per-protocol URLs for p.
+func (c Config) EndpointsFor(p Plan) Endpoints {
+	if p == PlanZen {
+		return c.Zen.Endpoints
+	}
+	return c.Endpoints
 }
 
 func (c Config) validate() error {
@@ -350,6 +514,32 @@ func (c Config) validate() error {
 	}
 	if err := validateURL("usage-url", c.Endpoints.Usage, c.AllowHTTP); err != nil {
 		return err
+	}
+	// Zen URLs are validated whenever the block is present, even if disabled:
+	// a typo must surface at load instead of at the first Zen request after an
+	// operator flips `enabled`. The zero Zen value (no block, plan off) is
+	// skipped because BaseURL is empty.
+	if c.Zen.BaseURL != "" {
+		for _, item := range []struct{ name, value string }{
+			{"zen.base-url", c.Zen.BaseURL},
+			{"zen.catalog-url", c.Zen.CatalogURL},
+			{"zen.chat-completions-url", c.Zen.Endpoints.ChatCompletions},
+			{"zen.messages-url", c.Zen.Endpoints.Messages},
+			{"zen.responses-url", c.Zen.Endpoints.Responses},
+			{"zen.balance-url", c.Zen.Endpoints.Balance},
+		} {
+			if err := validateURL(item.name, item.value, c.AllowHTTP); err != nil {
+				return err
+			}
+		}
+		if c.Zen.Endpoints.Google != "" {
+			if err := validateURL("zen.google-url", c.Zen.Endpoints.Google, c.AllowHTTP); err != nil {
+				return err
+			}
+		}
+		if c.Zen.ModelPrefix.Enabled && !validPrefix(c.Zen.ModelPrefix.Value) {
+			return fmt.Errorf("zen.model-prefix.value: invalid provider-ID characters %q", c.Zen.ModelPrefix.Value)
+		}
 	}
 	if len(c.APIKeys) == 0 {
 		return fmt.Errorf("api-keys: at least one key is required")
