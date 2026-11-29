@@ -1,8 +1,10 @@
-# OpenCode Go CLIProxyAPI 插件
+# OpenCode CLIProxyAPI 插件
 
-一个原生动态 Go 插件（适用于 [CLIProxyAPI](https://help.router-for.me/plugin/development)），将 OpenCode Go 以单一服务商（`opencode-go`）的形式暴露出来。
+一个原生动态 Go 插件（适用于 [CLIProxyAPI](https://help.router-for.me/plugin/development)），将 **OpenCode Go（订阅）** 与 **OpenCode Zen（按量付费）** 以单一服务商（`opencode`）的形式暴露出来。
 
-该插件统一了 OpenCode Go 上游各端点的模型发现、协议转换与执行，同时复用 CLIProxyAPI 内建的认证、调度、密钥轮换与冷却管理。
+两者共用同一把 API key，插件会在一个凭证卡片里同时呈现两套额度，并按模型所属计划自动选择上游端点。
+
+该插件统一了 OpenCode 上游各端点的模型发现、协议转换与执行，同时复用 CLIProxyAPI 内建的认证、调度、密钥轮换与冷却管理。
 
 ## 问题背景
 
@@ -16,14 +18,15 @@ OpenCode Go 的模型分布在多种 API 协议上（OpenAI Chat Completions、A
 
 ## 解决方案
 
-本插件将 OpenCode Go 以单一服务商（`opencode-go`）暴露，并由共享密钥池支撑：
+本插件将 OpenCode Go 与 Zen 以单一服务商（`opencode`）暴露，并由共享密钥池支撑：
 - **统一认证池**：只需配置一次密钥；CLIProxyAPI 会在所有协议间统一调度、轮换与冷却。
-- **透明的协议转换与路由**：客户端只需请求模型（如 `opencode-go/glm-5.2`、`opencode-go/gpt-5.6-luna`），无需关心上游协议格式。
-- **统一模型目录**：所有模型都会在 `/v1/models` 下以 `opencode-go` 服务商命名空间被发现和发布。
+- **透明的协议转换与路由**：客户端只需请求模型（如 `opencode-go/glm-5.3-flash`、`opencode-zen/claude-opus-5-5`），无需关心上游协议格式。
+- **统一模型目录**：两个计划的模型都会在 `/v1/models` 下被发现和发布。
+- **单卡片双额度**：一次刷新同时更新 Go 的三窗口用量与 Zen 的账户余额。
 
 ## 功能特性
 
-- **单一服务商命名空间**：模型统一带 `opencode-go` 前缀暴露（如 `opencode-go/glm-5.2`、`opencode-go/qwen3.7-max`、`opencode-go/gpt-5.6-luna`）。
+- **双计划命名空间**：Go 模型带 `opencode-go/` 前缀，Zen 模型带 `opencode-zen/` 前缀。同时存在于两个目录的模型（如 `glm-5.3-flash`）会注册两条记录，可分别用两个前缀精确选择计费来源；裸模型 ID 默认走 Go。
 - **官方 Console 端点**：默认按协议使用 OpenCode Console Go 网关的独立端点（目录 / OpenAI / Anthropic / Google 各自完整 URL），并保留 `/zen/go/v1` 单基地址兼容布局。
 - **按请求动态路由**：每次请求根据客户端协议、模型原生协议与可配置策略选择上游协议；同协议优先直通，跨协议复用现有适配器转换。
 - **多协议转换**：在客户端格式与上游端点之间转换请求与流式响应：
@@ -50,17 +53,17 @@ Release 构建由 CI 负责。
 
 ### Windows (AMD64)
 ```powershell
-go build -tags debug -buildmode=c-shared -o plugins/windows/amd64/opencode-go-cliproxyapi.dll .
+go build -tags debug -buildmode=c-shared -o plugins/windows/amd64/opencode-cliproxyapi.dll .
 ```
 
 ### Linux (AMD64)
 ```bash
-go build -tags debug -buildmode=c-shared -o plugins/linux/amd64/opencode-go-cliproxyapi.so .
+go build -tags debug -buildmode=c-shared -o plugins/linux/amd64/opencode-cliproxyapi.so .
 ```
 
 ### macOS (ARM64)
 ```bash
-go build -tags debug -buildmode=c-shared -o plugins/darwin/arm64/opencode-go-cliproxyapi.dylib .
+go build -tags debug -buildmode=c-shared -o plugins/darwin/arm64/opencode-cliproxyapi.dylib .
 ```
 
 将编译产物放入 CLIProxyAPI 的插件目录（例如 `<cliproxyapi_root>/plugins/<os>/<arch>/`）。
@@ -87,12 +90,12 @@ go build -tags debug -buildmode=c-shared -o plugins/darwin/arm64/opencode-go-cli
 
 ## 配置
 
-在 CLIProxyAPI 的 `config.yaml` 中通过 `plugins.configs.opencode-go-cliproxyapi` 配置本插件：
+在 CLIProxyAPI 的 `config.yaml` 中通过 `plugins.configs.opencode-cliproxyapi` 配置本插件：
 
 ```yaml
 plugins:
   configs:
-    opencode-go-cliproxyapi:
+    opencode-cliproxyapi:
       # 端点：默认使用 Console Go 网关，按协议分别配置（互不拼接）
       # catalog-url: "https://opencode.ai/inference/go/v1/models"
       # chat-completions-url: "https://opencode.ai/inference/go/openai/v1/chat/completions"
@@ -144,6 +147,18 @@ plugins:
           # endpoint 可选：不配置时使用该协议的默认端点（messages-url）
           # 配置时必须以 / 开头，并拼接到 base-url（前导 /v1 会被去掉）
           # endpoint: "/anthropic/v1/messages"
+
+      # OpenCode Zen（按量付费）计划。与 Go 共用上面的 api-keys，无需另配密钥。
+      # 开启后会同时拉取 Zen 模型目录（opencode-zen/ 前缀）并在凭证卡片里
+      # 追加一组余额额度，与 Go 的用量一起刷新。
+      zen:
+        enabled: true            # 默认 false，只服务 Go
+        # 可选覆盖（默认指向 https://opencode.ai/inference）
+        # catalog-url: "https://opencode.ai/inference/v1/models"
+        # balance-url: "https://opencode.ai/console/api/billing/status"
+        # model-prefix:
+        #   enabled: true
+        #   value: "opencode-zen"
 
       # 执行设置
       request-timeout: "5m"              # 上游请求超时（默认："5m"）

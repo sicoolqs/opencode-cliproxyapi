@@ -13,7 +13,7 @@
 3. **构建命令**（本机构建）：
    ```powershell
    $env:CGO_ENABLED = "1"
-   go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags "-s -w" -o "dist\opencode-go-cliproxyapi.dll" .
+   go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags "-s -w" -o "dist\opencode-cliproxyapi.dll" .
    ```
    生成后删除 `-buildmode=c-shared` 附带的 `.h` 文件。
 
@@ -25,7 +25,7 @@ MinGW-w64 只能产出 Windows PE 格式（`.dll`），无法产出 Linux ELF / 
 # Linux x64（glibc 基线 2.17，兼容绝大多数发行版）
 $env:CGO_ENABLED = "1"; $env:GOOS = "linux"; $env:GOARCH = "amd64"
 $env:CC = "D:\Work\zig\zig.exe cc -target x86_64-linux-gnu.2.17"
-go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags "-s -w" -o "dist\opencode-go-cliproxyapi.so" .
+go build -buildvcs=false -trimpath -buildmode=c-shared -ldflags "-s -w" -o "dist\opencode-cliproxyapi.so" .
 
 # macOS（如需）
 $env:CC = "D:\Work\zig\zig.exe cc -target x86_64-macos"    # Intel
@@ -37,7 +37,7 @@ $env:CC = "D:\Work\zig\zig.exe cc -target aarch64-macos"   # Apple Silicon
 - **默认用 glibc 目标（`x86_64-linux-gnu.2.17`）**：Debian/Ubuntu/CentOS 等主流镜像都是 glibc，运行时只认带版本号的 `libc.so.6`。
 - **禁止默认用 musl 目标**：musl 产物依赖无版本号的 `libc.so`，该文件在 glibc 系统上只存在于 `libc6-dev` 开发包，运行时 dlopen 直接报错：
   ```
-  dlopen .../opencode-go-cliproxyapi.so: libc.so: cannot open shared object file: No such file or directory
+  dlopen .../opencode-cliproxyapi.so: libc.so: cannot open shared object file: No such file or directory
   ```
   这是本项目实际踩过的坑（CPA 官方 Docker 镜像为 glibc）。
 - 只有确认宿主是 Alpine（musl 系统）时才用 `-target x86_64-linux-musl`。拿不准时请用户先在容器内执行 `cat /etc/os-release` 确认。
@@ -47,7 +47,7 @@ $env:CC = "D:\Work\zig\zig.exe cc -target aarch64-macos"   # Apple Silicon
 用字节级检查代替：
 
 ```powershell
-$bytes = [System.IO.File]::ReadAllBytes("dist\opencode-go-cliproxyapi.so")
+$bytes = [System.IO.File]::ReadAllBytes("dist\opencode-cliproxyapi.so")
 $text = [System.Text.Encoding]::ASCII.GetString($bytes)
 # ELF 头：$bytes[4]=2 → ELF64；offset 16 (u16)=0x03 → ET_DYN 共享库；offset 18 (u16)=0x3E → x86-64
 # libc 依赖：$text.Contains("libc.so.6`0") → glibc 产物正确
@@ -140,7 +140,7 @@ CPA 的 cooldown/重试流水线只认特定 `pluginabi.Error.Code`。插件在 
 
 ## 协议路由约定
 
-- **上游请求头（对齐 OpenCode 官方要求）**：Go 要求客户端用**自定义 User-Agent**（不能是 `Go-http-client/1.1`、`hertz`、`python-requests` 这类通用库/框架名）并发送稳定的 `x-opencode-session`。插件优先转发**有意义的客户端 UA**（如 `claude-cli/2.1.322`、`opencode/1.x`、`my-coding-agent/1.0`）；空值、超长（>200）、含控制字符或命中通用库/框架黑名单时回退为 `opencode-go-cliproxyapi/<version>`。session 优先取 CPA canonical / 客户端原生 session header（Claude Code、Codex 等），缺失时用对话首轮内容摘要，保证多轮稳定。不要恢复为默认 UA——文档明确把通用 UA 视为不合规客户端。
+- **上游请求头（对齐 OpenCode 官方要求）**：Go 要求客户端用**自定义 User-Agent**（不能是 `Go-http-client/1.1`、`hertz`、`python-requests` 这类通用库/框架名）并发送稳定的 `x-opencode-session`。插件优先转发**有意义的客户端 UA**（如 `claude-cli/2.1.322`、`opencode/1.x`、`my-coding-agent/1.0`）；空值、超长（>200）、含控制字符或命中通用库/框架黑名单时回退为 `opencode-cliproxyapi/<version>`。session 优先取 CPA canonical / 客户端原生 session header（Claude Code、Codex 等），缺失时用对话首轮内容摘要，保证多轮稳定。不要恢复为默认 UA——文档明确把通用 UA 视为不合规客户端。
 - **三类文本后端**：`chat-completions-url`（默认 `.../inference/go/openai/v1/chat/completions`）、`messages-url`（`.../anthropic/v1/messages`）、`responses-url`（`.../openai/v1/responses`）；`google-url` 仅作 generateContent 回退，`usage-url` 与 `catalog-url` 独立。
 - **路由优先级**：`route-overrides`（模型级）> `routing.mode` > 能力校验 > 原生回退。`prefer-client-protocol` 在模型「可服务」客户端协议时直接用客户端协议并透传（`conversion=false`），否则在 `allow-translation` 下回退原生协议并由插件翻译。
 - **Console 目录的能力假设**：`SpeaksProtocol` 对 Console 文本模型放行任意文本协议（`routing.go:86-89`），即假定网关跨 API 翻译；旧目录/非文本模型只认 `api` 声明与原生协议。这是已知的宽松点：模型即使只声明 `responses`，Chat Completions 客户端仍会被发到 chat-completions 端点。遇到「协议不匹配类」上游失败（404/405/EOF）时，先用 `route-overrides` 固定到原生协议验证。
