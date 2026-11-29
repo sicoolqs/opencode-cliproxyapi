@@ -81,7 +81,9 @@ OpenCode Go 的 Key 是**静态 Key，没有刷新/续期接口**。因此凭证
 - **健康探测**：`GET {usage-url}`，不消耗 token。只有 **401 判定失效**；5xx、403、网络错误、超时一律视为「不确定」，不得禁用凭证。
 - **失效隔离**：`auth.parse` / 重配置 / `auth.refresh` 探测到 401 → 对应凭证 `Disabled: true`，日志只输出 `key_fingerprint`（`keyHash` 前几位），**绝不打印 Key 明文**。
 - **最后凭证保护**：全部 Key 都探测失败时不禁用最后一个，否则 CPA 会因空池返回 503。
-- **凭证身份 = Key 哈希**（`authIDFor` = `opencode-go-key-<sha256>`）。Host 对 `Disabled` 是单向保留的（`preserveAuthDisabledState`），因此「换 Key」必须表现为「新凭证 ID」，不能靠复用旧 ID 复位禁用状态。
+- **凭证身份 = Key 哈希**（`authIDFor` = `opencode-key-<sha256>`）。Host 对 `Disabled` 是单向保留的（`preserveAuthDisabledState`），因此「换 Key」必须表现为「新凭证 ID」，不能靠复用旧 ID 复位禁用状态。
+- **provider 键是 `opencode`**（不是 `opencode-go`）：它同时是凭证卡片的标题。改它会让所有现有凭证变成孤立记录，因此**不要轻易改 provider 键**；如确需更改，必须先把服务器上的凭证文件手工改好再发布。
+- **`isCredentialID` 只认 `opencode-key-` 前缀**：宿主在 auth manager 就绪前会把文件名填进 id 字段（实测 `id="Personal.json"`），把文件名当 ID 会导致凭证识别失败并被误判为「已从配置移除」而禁用。任何时候判断「这是不是我们的凭证 ID」都必须走这个函数。
 - **旧凭证回收**：`materializeAuthRecords` 会把配置中已移除 Key 对应的凭证置为 `disabled`（文件保留，供人工删除），避免过期 Key 继续参与调度。
 - **周期体检**：**由插件自驱动**（`startHealthCheckLoop`，每 15 分钟复用 `materializeAuthRecords` 的探测+对账）。CPA 的 auto-refresh 循环**不会调度 API-key 类凭证**（`nextRefreshCheckAt` 在 `refresh_interval_seconds` 分支之前就把 `AuthKindAPIKey` 摘除），所以不要依赖宿主调度做周期检查；`auth.refresh` 处理器只为请求 401 触发的错误驱动刷新和手动刷新服务。`auth.refresh` 的响应必须回填 `StorageJSON` 里的 `disabled`（v8.0.61 起 Host 才有 `preserveAuthDisabledState`，旧宿主会直接采信响应中的 Disabled），只有 401 才能把 Disabled 翻成 true，任何路径都不得把它翻回 false。
 - **去重/状态归属**：需要跨 `register` / `reconfigure` 存活的状态（诊断去重、凭证集合）放在插件 `Manager`，不要放进每次重建的 `catalog.Manager`。

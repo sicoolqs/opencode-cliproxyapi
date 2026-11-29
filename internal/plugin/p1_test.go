@@ -193,7 +193,7 @@ func TestApplyAPIKeysAddsAndRetires(t *testing.T) {
 	dir := t.TempDir()
 	oldPath := filepath.Join(dir, "Personal.json")
 	oldID := authIDFor("sk-old")
-	if err := os.WriteFile(oldPath, []byte(`{"type":"opencode-go","id":"`+oldID+`","label":"Personal","api_key":"sk-old"}`), 0o600); err != nil {
+	if err := os.WriteFile(oldPath, []byte(`{"type":"opencode","id":"`+oldID+`","label":"Personal","api_key":"sk-old"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f := &fakeCaller{responder: func(method string, payload []byte) ([]byte, error) {
@@ -303,7 +303,7 @@ func healthCheckResponder(t *testing.T, dir string, rejected map[string]bool) fu
 func writeCredentialFile(t *testing.T, dir, name, key string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	record := `{"type":"opencode-go","id":"` + authIDFor(key) + `","label":"` + strings.TrimSuffix(name, ".json") + `","api_key":"` + key + `"}`
+	record := `{"type":"opencode","id":"` + authIDFor(key) + `","label":"` + strings.TrimSuffix(name, ".json") + `","api_key":"` + key + `"}`
 	if err := os.WriteFile(path, []byte(record), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -387,9 +387,9 @@ func TestRefreshAuthEchoesStoredDisabled(t *testing.T) {
 		rejected bool
 		want     bool
 	}{
-		{name: "stored-disabled-stays-disabled", storage: `{"type":"opencode-go","id":"x","api_key":"sk-x","disabled":true}`, want: true},
-		{name: "stored-enabled-stays-enabled", storage: `{"type":"opencode-go","id":"x","api_key":"sk-x"}`, want: false},
-		{name: "rejection-wins", storage: `{"type":"opencode-go","id":"x","api_key":"sk-x"}`, rejected: true, want: true},
+		{name: "stored-disabled-stays-disabled", storage: `{"type":"opencode","id":"x","api_key":"sk-x","disabled":true}`, want: true},
+		{name: "stored-enabled-stays-enabled", storage: `{"type":"opencode","id":"x","api_key":"sk-x"}`, want: false},
+		{name: "rejection-wins", storage: `{"type":"opencode","id":"x","api_key":"sk-x"}`, rejected: true, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeCaller{responder: responder(tc.rejected)}

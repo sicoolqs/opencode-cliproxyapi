@@ -149,7 +149,7 @@ func TestMaterializeDisablesRemovedCredential(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "Personal.json")
 	oldID := authIDFor("sk-old")
-	raw := []byte(`{"type":"opencode-go","id":"` + oldID + `","label":"Personal","api_key":"sk-old","custom":"keep"}`)
+	raw := []byte(`{"type":"opencode","id":"` + oldID + `","label":"Personal","api_key":"sk-old","custom":"keep"}`)
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestMaterializeInconclusiveProbePreservesState(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "Personal.json")
 	id := authIDFor("sk-keep")
-	raw := []byte(`{"type":"opencode-go","id":"` + id + `","label":"Personal","api_key":"sk-keep","disabled":true}`)
+	raw := []byte(`{"type":"opencode","id":"` + id + `","label":"Personal","api_key":"sk-keep","disabled":true}`)
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}

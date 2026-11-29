@@ -123,7 +123,7 @@ func TestAccountLabels(t *testing.T) {
 			t.Fatalf("got %q want %q", got, tt.want)
 		}
 	}
-	raw := []byte(`{"type":"opencode-go","id":"stable-id","label":"OpenCode Go credential hash","api_key":"one","disabled":true}`)
+	raw := []byte(`{"type":"opencode","id":"stable-id","label":"OpenCode Go credential hash","api_key":"one","disabled":true}`)
 	result, err := (authProvider{cfg: cfg}).ParseAuth(context.Background(), pluginapi.AuthParseRequest{Provider: ProviderID, RawJSON: raw})
 	if err != nil || result.Auth.Label != "Personal" || result.Auth.ID != "stable-id" || string(result.Auth.StorageJSON) != string(raw) {
 		t.Fatal("name migration changed credential storage")
@@ -135,7 +135,7 @@ func TestAccountLabels(t *testing.T) {
 
 func TestReadableAuthFilenameAtColdStartDoesNotDuplicate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "Personal.json")
-	raw := []byte(`{"type":"opencode-go","api_key":"existing","label":"Personal","disabled":true}`)
+	raw := []byte(`{"type":"opencode","api_key":"existing","label":"Personal","disabled":true}`)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -149,30 +149,15 @@ func TestReadableAuthFilenameAtColdStartDoesNotDuplicate(t *testing.T) {
 	if err := m.materializeAuthRecords(context.Background(), config.Config{APIKeys: []config.APIKey{{Value: "existing"}}}); err != nil {
 		t.Fatal(err)
 	}
-	// A file written by a pre-v1.0 build carries the legacy provider key. The
-	// upgrade must MIGRATE it (rewrite type/id in place) rather than create a
-	// second credential for the same key. Exactly one save is expected, and it
-	// must be a rewrite of the same file.
-	saves := f.callsOf(pluginabi.MethodHostAuthSave)
-	if len(saves) != 1 {
-		t.Fatalf("auth saves = %d, want exactly 1 (migration rewrite)", len(saves))
+	// The host reported a file name instead of an ID. The plugin must recover
+	// the identity from the file contents and see the credential already
+	// exists: no second record, no rewritten metadata.
+	if saves := f.callsOf(pluginabi.MethodHostAuthSave); len(saves) != 0 {
+		t.Fatalf("auth saves = %d, want 0 (existing credential must be reused)", len(saves))
 	}
-	var req pluginapi.HostAuthSaveRequest
-	if err := json.Unmarshal(saves[0].payload, &req); err != nil {
-		t.Fatalf("save payload: %v", err)
-	}
-	if req.Name != "Personal.json" {
-		t.Fatalf("migrated into %q, want the existing file", req.Name)
-	}
-	var rec authFileRecord
-	if err := json.Unmarshal(req.JSON, &rec); err != nil {
-		t.Fatalf("migrated record: %v", err)
-	}
-	if rec.Type != ProviderID || rec.ID != authIDFor("existing") {
-		t.Fatalf("record not migrated: type=%q id=%q", rec.Type, rec.ID)
-	}
-	if rec.APIKey != "existing" || !rec.Disabled {
-		t.Fatalf("migration changed the key or disabled state: %+v", rec)
+	after, _ := os.ReadFile(path)
+	if string(after) != string(raw) {
+		t.Fatal("existing credential metadata was modified")
 	}
 }
 

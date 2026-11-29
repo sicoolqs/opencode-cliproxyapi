@@ -28,16 +28,7 @@ import (
 // and Zen.
 const ProviderID = "opencode"
 
-// LegacyProviderID is the provider key used by releases up to v0.2.x, when the
-// plugin served the Go plan only. Records still carrying it are migrated on
-// sight (see migrateLegacyAuth): the host keys credentials by ID, so a provider
-// rename alone would orphan every existing credential.
-const LegacyProviderID = "opencode-go"
-
-// legacyAuthIDPrefix is the credential ID prefix written by those releases.
-const legacyAuthIDPrefix = "opencode-go-key-"
-
-// authIDPrefix is the current credential ID prefix.
+// authIDPrefix is the credential ID prefix this plugin writes.
 const authIDPrefix = "opencode-key-"
 
 // pluginName / pluginVersion are reported in registration metadata.
@@ -550,25 +541,17 @@ func authIDFor(key string) string {
 	return authIDPrefix + keyHash(key)
 }
 
-// legacyAuthIDFor reproduces the ID a pre-v1.0 build wrote for the same key, so
-// materializeAuthRecords can recognise an existing credential instead of
-// creating a duplicate.
-func legacyAuthIDFor(key string) string {
-	return legacyAuthIDPrefix + keyHash(key)
-}
-
 // isCredentialID reports whether id looks like an ID this plugin generated.
 // The host may report a file name in the id slot before its auth manager is
 // ready, so a bare file name must not be treated as an identity.
 func isCredentialID(id string) bool {
-	return strings.HasPrefix(id, authIDPrefix) || strings.HasPrefix(id, legacyAuthIDPrefix)
+	return strings.HasPrefix(id, authIDPrefix)
 }
 
 // isOurProvider reports whether a stored provider/type value belongs to this
-// plugin, accepting both the current and the pre-v1.0 key.
+// plugin.
 func isOurProvider(value string) bool {
-	v := strings.TrimSpace(value)
-	return v == ProviderID || v == LegacyProviderID
+	return strings.TrimSpace(value) == ProviderID
 }
 
 // probeCredential asks the upstream usage endpoint whether the key is
@@ -767,16 +750,10 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 			if json.Unmarshal(raw, &fileRec) != nil || fileRec.APIKey == "" {
 				return fmt.Errorf("existing plugin auth record is invalid")
 			}
-			// Recover the ID from the file's stored type so a pre-v1.0
-			// credential keeps its legacy ID here: the migration below keys off
-			// it, and overwriting it with the new ID would hide the very record
-			// that needs upgrading.
+			// Recover the identity from the file contents when the host could
+			// not supply one (or supplied a file name).
 			if !isCredentialID(id) {
-				if strings.EqualFold(strings.TrimSpace(fileRec.Type), LegacyProviderID) {
-					id = legacyAuthIDFor(fileRec.APIKey)
-				} else {
-					id = authIDFor(fileRec.APIKey)
-				}
+				id = authIDFor(fileRec.APIKey)
 			}
 			if rec.name == "" {
 				rec.name = filepath.Base(entry.Path)
@@ -813,13 +790,9 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 	// "no auth available"; keep them enabled when none validated healthy.
 	allowDisable := healthy > 0
 
-	// Both ID generations count as "configured": a credential written by a
-	// pre-v1.0 build still owns its key, so it must not be retired while the
-	// new ID is being created alongside it.
-	configured := make(map[string]struct{}, len(cfg.APIKeys)*2)
+	configured := make(map[string]struct{}, len(cfg.APIKeys))
 	for _, entry := range cfg.APIKeys {
 		configured[authIDFor(entry.Value)] = struct{}{}
-		configured[legacyAuthIDFor(entry.Value)] = struct{}{}
 	}
 
 	// Retire credentials whose key is no longer configured. A credential still
@@ -828,11 +801,6 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 	// treating it as removed would disable a working credential on upgrade.
 	for id, rec := range existing {
 		if _, ok := configured[id]; ok {
-			continue
-		}
-		debugTrace("retire-check id=%s legacy_prefix=%t name=%s disabled=%t",
-			id, strings.HasPrefix(id, legacyAuthIDPrefix), rec.name, rec.disabled)
-		if strings.HasPrefix(id, legacyAuthIDPrefix) {
 			continue
 		}
 		if rec.disabled {
@@ -876,32 +844,6 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 				if err := m.setAuthDisabled(ctx, rec.name, rec.path, false); err != nil {
 					_ = m.bridge.Log("warn", "opencode-go: failed to enable credential", map[string]any{"file": rec.name})
 				}
-			}
-		} else if legacy, hasLegacy := existing[legacyAuthIDFor(entry.Value)]; hasLegacy {
-			// Upgrade in place: a pre-v1.0 credential holds this key under the
-			// old provider key/ID. Rewriting its file keeps one credential per
-			// key (and its host-managed disabled state); creating a new record
-			// instead would leave two entries billing/service the same key.
-			if err := m.rewriteAuthProvider(ctx, legacy.name, legacy.path, ProviderID, id); err != nil {
-				_ = m.bridge.Log("warn", fmt.Sprintf(
-					"opencode-go: failed to migrate legacy credential %q: %v; impact: a second credential will be created for the same key",
-					legacy.name, err), map[string]any{"file": legacy.name})
-				// Fall through to normal creation so the key still gets served.
-				name := availableAuthName(label, reserved)
-				record, marshalErr := json.Marshal(authFileRecord{
-					Type: ProviderID, ID: id, Label: label, APIKey: entry.Value, Disabled: desiredDisabled,
-				})
-				if marshalErr != nil {
-					return fmt.Errorf("build auth record")
-				}
-				if errSave := m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{Name: name, JSON: record}); errSave != nil {
-					return errSave
-				}
-				reserved[name] = struct{}{}
-			} else {
-				_ = m.bridge.Log("info", fmt.Sprintf(
-					"opencode-go: migrated credential %q to provider %q; impact: none, the same key keeps serving", legacy.name, ProviderID),
-					map[string]any{"file": legacy.name, "reason": "provider-migration"})
 			}
 		} else {
 			name := availableAuthName(label, reserved)
@@ -964,32 +906,6 @@ func (m *Manager) setAuthDisabled(ctx context.Context, name, path string, disabl
 	return m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{Name: name, JSON: updated})
 }
 
-// rewriteAuthProvider stamps an existing credential file with the current
-// provider key and credential ID, preserving the API key, label and disabled
-// state. It is the in-place half of the v0.2.x -> v1.0 provider rename.
-func (m *Manager) rewriteAuthProvider(ctx context.Context, name, path, provider, id string) error {
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
-		return fmt.Errorf("credential file path unavailable")
-	}
-	raw, errRead := os.ReadFile(path)
-	if errRead != nil {
-		return errRead
-	}
-	var record map[string]any
-	if errUnmarshal := json.Unmarshal(raw, &record); errUnmarshal != nil || len(record) == 0 {
-		return fmt.Errorf("invalid credential file")
-	}
-	record["type"] = provider
-	record["provider"] = provider
-	record["id"] = id
-	updated, errMarshal := json.Marshal(record)
-	if errMarshal != nil {
-		return errMarshal
-	}
-	return m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{Name: name, JSON: updated})
-}
-
-// authPath resolves a credential file path from the host's auth list.
 // handleModels implements model.static / model.for_auth (FR-003): the last
 // good catalog snapshot mapped to wire ModelInfos; empty catalog yields an
 // empty slice, not an error.

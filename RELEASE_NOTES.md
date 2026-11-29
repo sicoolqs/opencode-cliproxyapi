@@ -3,7 +3,7 @@
 ### 重要变更
 
 - **插件更名为 `opencode-cliproxyapi`**（原 `opencode-go-cliproxyapi`）。构建产物同步改名：`opencode-cliproxyapi.so` / `.dll` / `.dylib`。升级时请删除旧文件。
-- **provider ID 仍是 `opencode-go`**，凭证 ID 格式（`opencode-go-key-<sha256>`）不变，已有凭证无需迁移。
+- **provider ID 改为 `opencode`**（原 `opencode-go`），凭证 ID 前缀同步变为 `opencode-key-<sha256>`。这是凭证卡片的标题来源，升级前必须手工迁移服务器上的凭证文件（见「升级说明」）。
 - **同时支持 OpenCode Go（订阅）与 OpenCode Zen（按量付费）**。两者共用同一把 API key，无需分别配置。
 
 ### 新增
@@ -49,6 +49,21 @@ plugins:
 - 用 `opencode-cliproxyapi.so`（或对应平台产物）替换旧的 `opencode-go-cliproxyapi.so`。
 - CPA 配置中 `plugins.configs.opencode-go-cliproxyapi` 改名或新增为 `plugins.configs.opencode-cliproxyapi`。
 - 需要 Zen 时在配置中加 `zen.enabled: true`；不加则维持原行为。
+- **迁移已有凭证**（provider 改名，必须先做）。在 `auths/` 目录下把旧凭证文件的 `type` 与 `id` 改成新值，例如：
+
+  ```json
+  {"type":"opencode-go","id":"opencode-go-key-<sha256>","api_key":"oc_sk_...","label":"Personal"}
+  ```
+
+  改为：
+
+  ```json
+  {"type":"opencode","provider":"opencode","id":"opencode-key-<sha256>","api_key":"oc_sk_...","label":"Personal"}
+  ```
+
+  `<sha256>` 是 API key 的 SHA-256 十六进制值，可直接沿用旧 ID 后半段，只替换前缀。
+  未迁移的凭证不会被识别为本站插件，会显示为未知 provider。
+
 - 重启 CLIProxyAPI。
 
 **完整变更记录**：https://github.com/sicoolqs/opencode-cliproxyapi/compare/v0.2.2...v1.0.0
