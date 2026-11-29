@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"html"
 	"net/http"
 	"reflect"
 	"strings"
@@ -20,6 +23,7 @@ import (
 
 	"opencode-cliproxyapi/internal/catalog"
 	"opencode-cliproxyapi/internal/config"
+	"opencode-cliproxyapi/internal/logo"
 )
 
 // ---- test doubles -------------------------------------------------------
@@ -429,7 +433,7 @@ func TestRegisterSuccessPublishesModels(t *testing.T) {
 	if reg.SchemaVersion != pluginabi.SchemaVersion {
 		t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, pluginabi.SchemaVersion)
 	}
-	if reg.Metadata.Name != "opencode-cliproxyapi" || reg.Metadata.Version != pluginVersion ||
+	if reg.Metadata.Name != pluginDisplayName || reg.Metadata.Version != pluginVersion ||
 		len(reg.Metadata.ConfigFields) != 19 {
 		t.Fatalf("metadata wrong: %+v", reg.Metadata)
 	}
@@ -678,6 +682,93 @@ func TestRegisterMetadataCarriesGitHubRepository(t *testing.T) {
 		bytes.Contains(env.Result, []byte(`"GitHubRepository":""`)) {
 		t.Fatalf("envelope metadata lacks non-empty GitHubRepository: %s", env.Result)
 	}
+}
+
+// TestRegisterDisplayMetadata pins what the management plugin list renders.
+// CPAMC titles the row with metadata.Name (it falls back to the plugin ID only
+// when that is empty) and loads metadata.Logo as an <img src>, swapping in a
+// generic plug icon when the image fails to load.
+func TestRegisterDisplayMetadata(t *testing.T) {
+	m, _ := newTestManager(catalogResponder(true, testCatalogJSON))
+	t.Cleanup(func() { _, _ = m.HandleCall("plugin.shutdown", nil) })
+
+	var reg registrationResult
+	decodeResult(t, mustHandle(t, m, "plugin.register", lifecycleRequestBody(testValidYAML)), &reg)
+	meta := reg.Metadata
+	if meta.Name != pluginDisplayName || meta.Author != pluginAuthor || meta.Logo != logo.URL {
+		t.Fatalf("display metadata wrong: %+v", meta)
+	}
+	if meta.Name == "" || meta.Name == pluginName {
+		t.Fatalf("metadata.Name = %q, want a display name rather than the plugin ID", meta.Name)
+	}
+	// The host HTML-escapes metadata and CPAMC does not decode it for these
+	// fields, so anything html.EscapeString rewrites would be shown escaped.
+	for field, value := range map[string]string{"Name": meta.Name, "Author": meta.Author, "Logo": meta.Logo} {
+		if escaped := html.EscapeString(value); escaped != value {
+			t.Fatalf("metadata.%s = %q would be displayed as %q", field, value, escaped)
+		}
+	}
+	assertLogoIsRenderable(t, meta.Logo)
+}
+
+// logoDataURLPrefix marks metadata.Logo as an inline image. The management
+// panel uses the value as an <img src> as is, so carrying the SVG inside the
+// plugin needs no network access.
+const logoDataURLPrefix = "data:image/svg+xml;base64,"
+
+// assertLogoIsRenderable decodes the logo data URL and checks it is an image
+// the plugin list can show. The list applies object-fit: cover to a 40x40 box
+// on a theme-dependent surface, so the logo must be a square SVG on an opaque
+// tile: a 4:5 mark is cropped and a transparent one vanishes on a dark theme.
+func assertLogoIsRenderable(t *testing.T, dataURL string) {
+	t.Helper()
+
+	if !strings.HasPrefix(dataURL, logoDataURLPrefix) {
+		t.Fatalf("metadata.Logo = %.40q..., want a %q data URL", dataURL, logoDataURLPrefix)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, logoDataURLPrefix))
+	if err != nil {
+		t.Fatalf("metadata.Logo is not valid standard base64: %v", err)
+	}
+
+	type svgRect struct {
+		X      string `xml:"x,attr"`
+		Y      string `xml:"y,attr"`
+		Width  string `xml:"width,attr"`
+		Height string `xml:"height,attr"`
+		Fill   string `xml:"fill,attr"`
+	}
+	var svgDoc struct {
+		ViewBox string    `xml:"viewBox,attr"`
+		Rects   []svgRect `xml:"rect"`
+	}
+	if err := xml.Unmarshal(raw, &svgDoc); err != nil {
+		t.Fatalf("embedded logo is not well-formed XML: %v", err)
+	}
+	dims := strings.Fields(svgDoc.ViewBox)
+	if len(dims) != 4 || dims[2] == "0" || dims[2] != dims[3] {
+		t.Fatalf("embedded logo viewBox = %q, want a square: the plugin list crops it with object-fit: cover", svgDoc.ViewBox)
+	}
+	if len(svgDoc.Rects) == 0 {
+		t.Fatalf("embedded logo has no tile: a transparent mark is invisible on a dark theme")
+	}
+	tile := svgDoc.Rects[0]
+	if (tile.X != "" && tile.X != "0") || (tile.Y != "" && tile.Y != "0") ||
+		tile.Width != dims[2] || tile.Height != dims[3] || !opaqueHexColor(tile.Fill) {
+		t.Fatalf("embedded logo tile = %+v, want the full viewBox filled with an opaque #rrggbb color", tile)
+	}
+}
+
+func opaqueHexColor(value string) bool {
+	if len(value) != 7 || value[0] != '#' {
+		return false
+	}
+	for _, c := range value[1:] {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestRegisterIgnoresInjectedHostKeys(t *testing.T) {

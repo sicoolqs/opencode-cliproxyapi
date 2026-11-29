@@ -74,6 +74,16 @@ $text = [System.Text.Encoding]::ASCII.GetString($bytes)
 - **协议自适应对两个 plan 等价**：`ResolveRoute` / `firstUsableFor` / `EndpointURLFor` 都以记录的 plan 取端点，Zen 模型同样遵守 `routing.mode` 与 `route-overrides`。改动路由逻辑时必须两条腿都验证（`TestExecutorZenModelUsesZenEndpoint`）。
 - **向后兼容**：未配置 `zen:` 段时 `config.Zen` 的 `Enabled` 为 false，只拉 Go 目录，行为与 v0.2.x 一致。
 
+## 插件列表展示（注册元数据）
+
+管理面板（CPAMC）的插件列表直接渲染 `plugin.register` 响应里的 `metadata`：标题取 `metadata.Name`（为空才回落到插件 ID），图标取 `metadata.Logo`，由**浏览器**当作 `<img src>` 直接加载，加载失败则回退为通用插头图标。这些字段只影响展示，插件 ID、provider、凭证与配置键都不受影响。
+
+- **`pluginName` 不是显示名**：它同时是上游 User-Agent 的回退产品标识（`opencode-cliproxyapi/<version>`，见「协议路由约定」），必须保持为裸插件 ID。显示名与作者是 `pluginDisplayName` / `pluginAuthor`，图标来自 `internal/logo` 包的 `logo.URL`，三者都只在 `registrationEnvelope()` 组装。
+- **显示名不要含 `&` `'` `"` `<` `>`**：宿主用 `html.EscapeString` 转义整个 metadata（`internal/api/handlers/management/plugins.go`），CPAMC 只对 OAuth 入口字段做实体解码，`metadata.name` / `logo` 原样显示——写成 `Go & Zen` 会显示成 `Go &amp; Zen`。用 `+` 代替。
+- **`Logo` 是编译进插件的 data URL，不是网址**：`internal/logo` 用 `//go:embed logo.svg` 读入图标并以 base64 编码成 `logo.URL`，面板把它原样当 `<img src>`，所以图标不依赖浏览器访问 GitHub，部署新产物即生效。**必须 base64，不能内联 SVG 原文**：同上的 `html.EscapeString` 会把原文里的 `<` `>` `&` `"` `'` 转义成实体而损坏图片。改图标只需替换 `internal/logo/logo.svg` 并发新版；`TestRegisterDisplayMetadata` 会解码并校验下面的图形约束。`Description` 不用填：SDK 的 `pluginapi.Metadata` 没有该字段，宿主编码注册响应时直接丢弃。
+- **`internal/logo/logo.svg` 必须是带不透明底板的正方形**：CPAMC 的图标容器是 40×40（移动端 36×36）、`overflow: hidden`、`border-radius: 10px`，且 `img` 为 `object-fit: cover`——竖图会被裁切；OpenCode 标志原生是 4:5、边框近黑（`#211E1E`），透明底在深色主题下不可见。文件内用 `prefers-color-scheme` 媒体查询切换配色（与 Model Quota 面板对同一标志的处理一致）；CPAMC 默认 `auto` 主题按同一媒体查询解析，手动选了相反主题时靠不透明底板保证可见。
+- **宿主对 `Metadata.Name` 的其他用法**：注册日志字段 `plugin_name`（`pluginhost: plugin registered plugin_id=… plugin_name=… version=…`，部署验证请按 `plugin_id` 过滤），以及认证入口的默认名（`auth_provider.go` 仅在插件声明了 `auth entries` 时才套用，本插件未声明）。
+
 ## 凭证生命周期约定
 
 OpenCode Go 的 Key 是**静态 Key，没有刷新/续期接口**。因此凭证策略固定为「校验 + 隔离 + 平滑轮换」，**不要伪造 OAuth 续期或向上游发刷新请求**。

@@ -20,6 +20,7 @@ import (
 	"opencode-cliproxyapi/internal/catalog"
 	"opencode-cliproxyapi/internal/config"
 	"opencode-cliproxyapi/internal/errclass"
+	"opencode-cliproxyapi/internal/logo"
 )
 
 // ProviderID is the single provider key served by this plugin (FR-001). It is
@@ -31,10 +32,26 @@ const ProviderID = "opencode"
 // authIDPrefix is the credential ID prefix this plugin writes.
 const authIDPrefix = "opencode-key-"
 
-// pluginName / pluginVersion are reported in registration metadata.
+// pluginName is the plugin's machine identity, not its display name: it is
+// also the User-Agent product token (pluginName + "/" + pluginVersion, see
+// executor.go) that OpenCode requires to be a custom client name, so it must
+// stay the bare plugin ID. The management UI title is pluginDisplayName.
 const (
 	pluginName    = "opencode-cliproxyapi"
-	pluginVersion = "1.0.0"
+	pluginVersion = "1.0.1"
+)
+
+// Display metadata for the management plugin list. CPAMC titles the row with
+// metadata.Name (falling back to the plugin ID only when empty) and loads
+// metadata.Logo as an <img src> directly from the browser; the logo is the
+// embedded logo.URL data URL. None of these are lookup keys: the plugin ID,
+// provider, credential and config keys are unaffected by them.
+const (
+	// pluginDisplayName must not contain & ' " < >: the host HTML-escapes
+	// metadata (html.EscapeString) and CPAMC does not decode those entities
+	// for metadata.name, so "Go & Zen" would render as "Go &amp; Zen".
+	pluginDisplayName = "OpenCode (Go 订阅 + Zen 按量付费)"
+	pluginAuthor      = "sicoolqs"
 )
 
 // githubRepoURL satisfies the host's validPlugin gate (host.go
@@ -301,10 +318,11 @@ func registrationEnvelope() []byte {
 	return okEnvelope(registrationResult{
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
-			Name:             pluginName,
+			Name:             pluginDisplayName,
 			Version:          pluginVersion,
-			Author:           pluginName,
+			Author:           pluginAuthor,
 			GitHubRepository: githubRepoURL,
+			Logo:             logo.URL,
 			ConfigFields:     pluginConfigFields(),
 		},
 		Capabilities: capabilities{

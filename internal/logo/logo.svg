@@ -1,0 +1,22 @@
+<svg viewBox="0 0 128 128" width="128" height="128" xmlns="http://www.w3.org/2000/svg">
+  <title>OpenCode</title>
+  <!--
+    OpenCode mark published as metadata.Logo for the management plugin list.
+    The list shows it through <img> with object-fit: cover inside a 40x40
+    rounded box, so the mark sits on a square, opaque tile: the bare mark is
+    4:5 (it would be cropped) and its near-black frame would disappear on a
+    dark theme. Mark geometry follows opencode.ai/favicon.svg at 1/4 scale.
+    The color-scheme query keeps the same colors the Model Quota panel uses
+    for this mark on light and dark themes; the tile is never transparent, so
+    the icon stays legible even when the panel theme disagrees with the OS.
+  -->
+  <rect class="oc-tile" width="128" height="128" fill="#ffffff" />
+  <rect x="48" y="56" width="32" height="32" fill="#bcbbbb" />
+  <path class="oc-frame" fill-rule="evenodd" d="M96 104H32V24H96V104ZM80 40H48V88H80V40Z" fill="#211e1e" />
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .oc-tile { fill: #131010; }
+      .oc-frame { fill: #edf0f5; }
+    }
+  </style>
+</svg>
