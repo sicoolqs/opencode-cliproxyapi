@@ -22,9 +22,28 @@ const credentialRefreshInterval = 15 * time.Minute
 // authProvider implements the pluginapi.AuthProvider contract.
 type authProvider struct{ cfg config.Config }
 
-var _ pluginapi.AuthProvider = authProvider{}
+var (
+	_ pluginapi.AuthProvider        = authProvider{}
+	_ pluginapi.AuthProviderEntries = authProvider{}
+)
 
 func (authProvider) Identifier() string { return ProviderID }
+
+// authProviderDisplayName is the label the host shows for this provider, e.g.
+// on the credential card. It names both plans because a single credential
+// serves Go and Zen; the host falls back to Metadata.Name (the plugin name)
+// when an entry leaves Name empty.
+const authProviderDisplayName = "OpenCode (Go + Zen)"
+
+// AuthEntries publishes the per-provider display metadata. Without it the host
+// labels the credential with the provider identifier ("opencode-go"), which
+// reads as if only the Go plan were available.
+func (authProvider) AuthEntries() []pluginapi.AuthProviderEntry {
+	return []pluginapi.AuthProviderEntry{{
+		Identifier: ProviderID,
+		Name:       authProviderDisplayName,
+	}}
+}
 
 func (p authProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
 	debugTrace("auth parse request provider=%s file=%s raw_bytes=%d", req.Provider, req.FileName, len(req.RawJSON))
@@ -42,7 +61,10 @@ func (p authProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseReques
 		}
 		return pluginapi.AuthParseResponse{}, nil
 	}
-	if (req.Provider != "" && req.Provider != ProviderID) || (raw.Type != ProviderID && raw.Provider != ProviderID) {
+	// Accept the pre-v1.0 provider key so an upgrade parses existing files
+	// instead of reporting them unhandled.
+	if (req.Provider != "" && !isOurProvider(req.Provider)) ||
+		(!isOurProvider(raw.Type) && !isOurProvider(raw.Provider)) {
 		return pluginapi.AuthParseResponse{Handled: false}, nil
 	}
 	if strings.TrimSpace(raw.APIKey) == "" {
@@ -99,12 +121,47 @@ func accountLabel(cfg config.Config, key, existing string, fallbackIndex int) st
 			break
 		}
 	}
+	// A previously generated label is replaced (it may still say "OpenCode Go"
+	// from a build that served the Go plan only); an operator-supplied one is
+	// kept as-is.
 	label := strings.TrimSpace(existing)
-	if label != "" && !strings.HasPrefix(label, "OpenCode Go credential ") && !strings.HasPrefix(label, "opencode-go-key-") {
+	if label != "" && !isGeneratedLabel(label) {
 		return label
 	}
 	if len(cfg.APIKeys) > 1 {
-		return fmt.Sprintf("OpenCode Go %d", index+1)
+		return fmt.Sprintf("OpenCode %d", index+1)
 	}
-	return "OpenCode Go"
+	return "OpenCode"
+}
+
+// isGeneratedLabel reports whether label was produced by accountLabel rather
+// than typed by an operator. Generated forms are "OpenCode" / "OpenCode N"
+// plus the legacy "OpenCode Go" / "OpenCode Go N" and the even older
+// "<id>-key-…" fingerprints.
+func isGeneratedLabel(label string) bool {
+	// Old builds wrote the credential ID itself as the label; any such value
+	// starts with the ID prefix and is safe to regenerate.
+	if strings.HasPrefix(label, "opencode-go-key-") {
+		return true
+	}
+	for _, prefix := range []string{"OpenCode"} {
+		if !strings.HasPrefix(label, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(label, prefix))
+		// Accept only the bare prefix or a numbered variant; anything else
+		// (e.g. "OpenCode Work") was written by a human.
+		if rest == "" || rest == "Go" {
+			return true
+		}
+		if _, err := strconv.Atoi(rest); err == nil {
+			return true
+		}
+		if num, ok := strings.CutPrefix(rest, "Go "); ok {
+			if _, err := strconv.Atoi(num); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }

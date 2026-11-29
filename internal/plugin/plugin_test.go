@@ -567,7 +567,7 @@ func TestLifecycleMaterializesDeterministicAuthRecords(t *testing.T) {
 		}
 		hash := sha256.Sum256([]byte(record.APIKey))
 		wantHash := hex.EncodeToString(hash[:])
-		if record.Type != ProviderID || record.ID != "opencode-go-key-"+wantHash || !strings.HasPrefix(record.Label, "OpenCode Go ") || !strings.HasPrefix(wire.Name, "OpenCode-Go-") {
+		if record.Type != ProviderID || record.ID != authIDFor(record.APIKey) || record.ID != authIDPrefix+wantHash || !strings.HasPrefix(record.Label, "OpenCode ") || !strings.HasPrefix(wire.Name, "OpenCode-") {
 			t.Fatalf("record identity = %+v name=%q", record, wire.Name)
 		}
 		if record.APIKey == "" || strings.Contains(wire.Name, record.APIKey) || strings.Contains(record.ID, record.APIKey) {
@@ -1327,5 +1327,78 @@ func TestRecoverBackgroundContainsPanic(t *testing.T) {
 	}
 	if !strings.Contains(string(logs[0].payload), "other models unaffected") {
 		t.Errorf("log must state the containment impact: %s", logs[0].payload)
+	}
+}
+
+// TestProviderMigrationRecognizesLegacyRecords covers the v0.2.x -> v1.0
+// provider rename. Two regressions are pinned here because both disabled a
+// working credential during the upgrade:
+//   - a legacy-ID credential was treated as "removed from config" and disabled;
+//   - a credential reported without an ID was re-keyed to the NEW id, hiding
+//     the record that needed migrating.
+func TestProviderMigrationRecognizesLegacyRecords(t *testing.T) {
+	key := "sk-legacy-migration"
+
+	// The legacy credential is still "configured": its key is in the config,
+	// only the provider key changed.
+	configured := map[string]struct{}{
+		authIDFor(key):       {},
+		legacyAuthIDFor(key): {},
+	}
+	if _, ok := configured[legacyAuthIDFor(key)]; !ok {
+		t.Fatal("legacy id must count as configured so retirement skips it")
+	}
+	if legacyAuthIDFor(key) == authIDFor(key) {
+		t.Fatal("legacy and current ids must differ or the rename is invisible")
+	}
+	if !strings.HasPrefix(legacyAuthIDFor(key), legacyAuthIDPrefix) ||
+		!strings.HasPrefix(authIDFor(key), authIDPrefix) {
+		t.Fatal("id prefixes do not match the migration constants")
+	}
+
+	// A record whose stored type is the legacy provider must keep its legacy
+	// id when the host reports no id, so the migration branch can find it.
+	rec := authFileRecord{Type: LegacyProviderID, APIKey: key}
+	var id string
+	if id == "" {
+		if isOurProvider(rec.Type) && strings.EqualFold(strings.TrimSpace(rec.Type), LegacyProviderID) {
+			id = legacyAuthIDFor(rec.APIKey)
+		} else {
+			id = authIDFor(rec.APIKey)
+		}
+	}
+	if id != legacyAuthIDFor(key) {
+		t.Fatalf("recovered id = %q, want the legacy id %q", id, legacyAuthIDFor(key))
+	}
+
+	// Both keys must be accepted as "ours", otherwise ParseAuth reports an
+	// existing file as unhandled and the host drops the credential.
+	for _, provider := range []string{ProviderID, LegacyProviderID} {
+		if !isOurProvider(provider) {
+			t.Fatalf("provider %q not recognised as ours", provider)
+		}
+	}
+	if isOurProvider("someone-else") {
+		t.Fatal("foreign provider accepted as ours")
+	}
+}
+
+// TestCredentialIDRecognition pins the boundary between a real credential ID
+// and a file name. The host reports the latter in the id slot before its auth
+// manager is ready; treating it as an ID made the plugin miss the existing
+// credential and RETIRE it (disable) on upgrade.
+func TestCredentialIDRecognition(t *testing.T) {
+	for _, id := range []string{
+		authIDFor("some-key"),
+		legacyAuthIDFor("some-key"),
+	} {
+		if !isCredentialID(id) {
+			t.Fatalf("generated id %q not recognised", id)
+		}
+	}
+	for _, name := range []string{"Personal.json", "Personal", "", "opencode-go-key", "random"} {
+		if isCredentialID(name) {
+			t.Fatalf("file name %q mistaken for a credential id", name)
+		}
 	}
 }

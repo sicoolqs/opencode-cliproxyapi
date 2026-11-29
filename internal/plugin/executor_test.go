@@ -1543,7 +1543,7 @@ func TestExecutorIdentifierAndCountTokens(t *testing.T) {
 		t.Fatalf("identifier: %v", err)
 	}
 	env := decodeEnv(t, resp)
-	if !env.OK || !strings.Contains(string(env.Result), `"identifier":"opencode-go"`) {
+	if !env.OK || !strings.Contains(string(env.Result), `"identifier":"opencode"`) {
 		t.Fatalf("identifier envelope = %s", resp)
 	}
 	resp, err = m.HandleCall("executor.count_tokens", nil)
