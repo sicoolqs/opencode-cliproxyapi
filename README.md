@@ -37,11 +37,12 @@ OpenCode Go 的模型分布在多种 API 协议上（OpenAI Chat Completions、A
 - **动态目录发现**：拉取远端模型目录，解析名称、上下文/输出上限、输入模态与原生协议，支持本地兜底与自定义路由覆盖。
 - **多密钥认证调度**：汇聚多个 API 密钥，复用 CLIProxyAPI 原生调度器，在所有协议间做轮换、重试与错误冷却。
 - **凭证健康检查与自动隔离**：注册/重配置时校验每个 Key；401 失效的凭证自动禁用并记录指纹，已移除的旧凭证自动停用，轮换 Key 无需重启即可平滑切换。
+- **订阅失效（退订）行为明确**：Go 订阅失效后，Go 目录的 403 会把 `opencode-go/*` 模型从目录中撤下（不再把永远 403 的模型挂在列表里），额度卡片显示「订阅未生效」说明分组，凭证**保持启用**（同一把 key 仍在服务 Zen），并只记录一条 warn 日志；Zen 模型与余额不受影响。同一次刷新会独立请求两份目录，Go 失败不再连带丢弃 Zen。
 - **原生配额**：滚动、周、月配额统一走 CLIProxyAPI 通用配额接口，并使用当前选中的凭证。不再保留独立的插件页面。
 
 ## 环境要求
 
-- **CLIProxyAPI**：`v8.0.0+`
+- **CLIProxyAPI**：`v8.1.8+`（插件声明 `SchemaVersion 11`；本项目以 v8.1.15 为构建/审计基线）
 - **Go 工具链**：Go 1.26.7+（C-shared 构建模式需要开启 CGO）
 
 > 兼容性验证基线：CLIProxyAPI `v8.0.56`、Claude Code `2.1.318`（Release 构建，Windows amd64）。插件 ABI 为 1，注册 schema 由 CPA SDK 自动上报。
@@ -183,7 +184,7 @@ plugins:
 | `model-prefix.enabled` | `bool` | `true` | 为 `true` 时客户端模型名为 `<prefix>/<model>`；为 `false` 时使用裸模型 ID。 |
 | `model-prefix.value` | `string` | `opencode-go` | 开启前缀时的服务商前缀字符串。 |
 | `catalog.refresh-interval` | `duration` | `15m` | 目录轮询刷新间隔（如 `15m`、`1h`）。最小为 `1m`。 |
-| `catalog.stale-while-unavailable` | `bool` | `true` | 为 `true` 时，更新失败则继续提供上一次有效的目录快照。 |
+| `catalog.stale-while-unavailable` | `bool` | `true` | 为 `true` 时，更新失败则继续提供上一次有效的目录快照。**不适用于订阅失效**：Go 目录返回 403（无有效 Go 订阅）时始终撤下 Go 模型，此开关不会把它们重新挂回列表。 |
 | `protocols.chat-completions` | `bool` | `true` | 允许 Chat Completions 作为上游协议。 |
 | `protocols.messages` | `bool` | `true` | 允许 Messages 作为上游协议。 |
 | `protocols.responses` | `bool` | `true` | 允许 Responses 作为上游协议。 |
@@ -285,6 +286,20 @@ routing:
 ```
 
 代价：402/429/5xx 时每次都要真实等待上游响应，而不是快速失败；401 仍会触发插件的凭证禁用（15 分钟体检后恢复），最后凭证保护仍生效，不会出现 503 空池。
+
+### 退订 OpenCode Go 之后
+
+取消 Go 订阅后，插件的行为是确定的（不需要改配置）：
+
+| 位置 | 表现 |
+|---|---|
+| 模型目录 | `opencode-go/*` 从 `/v1/models` 撤下（下次刷新，默认 15 分钟内）；`opencode-zen/*` 照常发布。`catalog.stale-while-unavailable` **不会**把 Go 模型挂回来 |
+| 调用已撤下的 Go 模型 | `403` + `auth_failure`，报文说明「OpenCode Go subscription required」；不再误报 `invalid model` |
+| 额度卡片 | Go 分组显示「订阅未生效」说明，不再是整卡报错；Zen 余额分组照常显示 |
+| 凭证状态 | **保持启用**（同一把 key 仍服务 Zen），不写 `disabled`；日志只记一条 warn（含 key 指纹，不含明文） |
+| 日志 | 一条 `no active OpenCode Go subscription` 警告，之后不重复刷屏；续订后再次失效会重新记录 |
+
+续订后无需重启：下一次目录刷新会把 Go 模型重新发布出来。
 
 ## 测试
 

@@ -38,7 +38,7 @@ const authIDPrefix = "opencode-key-"
 // stay the bare plugin ID. The management UI title is pluginDisplayName.
 const (
 	pluginName    = "opencode-cliproxyapi"
-	pluginVersion = "1.0.1"
+	pluginVersion = "1.0.2"
 )
 
 // Display metadata for the management plugin list. CPAMC titles the row with
@@ -90,6 +90,13 @@ type Manager struct {
 	// is new again.
 	diagMu     sync.Mutex
 	diagActive map[string]struct{}
+
+	// subMu guards subLogged: the key fingerprints already reported as having
+	// no active Go subscription. The health check runs every 15 minutes, so
+	// without suppression a lapsed subscription would log four times an hour
+	// until it is renewed.
+	subMu     sync.Mutex
+	subLogged map[string]struct{}
 }
 
 // NewManager returns a dispatcher whose outbound traffic flows through bridge.
@@ -538,6 +545,12 @@ const (
 	credentialUnknown credentialHealth = iota
 	credentialHealthy
 	credentialRejected
+	// credentialUnentitled means the key itself is valid (the endpoint did
+	// not answer 401) but the workspace behind it has no active Go
+	// subscription. It is not a credential fault: the key must stay enabled
+	// because it also serves the pay-as-you-go plan, and disabling it would
+	// turn a billing state into an auth outage.
+	credentialUnentitled
 )
 
 // keyHash returns the full sha256 hex of a key (auth identity).
@@ -575,6 +588,12 @@ func isOurProvider(value string) bool {
 // probeCredential asks the upstream usage endpoint whether the key is
 // accepted. Only a definitive 401 disables a credential: 5xx and transport
 // errors are transient and must never quarantine a working key.
+//
+// A 403 is NOT treated as unknown. The usage endpoint answers 403 when the key
+// authenticates but the workspace has no Go subscription (documented
+// EntitlementError), which is a definite, operator-actionable state that must
+// be visible rather than silently invisible; it is reported separately so it
+// can be logged without disabling a key that still serves Zen.
 func (m *Manager) probeCredential(ctx context.Context, cfg config.Config, key string) credentialHealth {
 	if m.bridge == nil || strings.TrimSpace(key) == "" {
 		return credentialUnknown
@@ -602,6 +621,10 @@ func (m *Manager) probeCredential(ctx context.Context, cfg config.Config, key st
 		return credentialHealthy
 	case http.StatusUnauthorized:
 		return credentialRejected
+	case http.StatusForbidden:
+		if goSubscriptionMissing(resp.Body) {
+			return credentialUnentitled
+		}
 	}
 	return credentialUnknown
 }
@@ -631,7 +654,8 @@ func (m *Manager) refreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 	}
 	key := strings.TrimSpace(req.Attributes["api_key"])
 	if key != "" {
-		switch m.probeCredential(ctx, cfg, key) {
+		health := m.probeCredential(ctx, cfg, key)
+		switch health {
 		case credentialRejected:
 			auth.Disabled = true
 			if m.bridge != nil {
@@ -643,6 +667,14 @@ func (m *Manager) refreshAuth(ctx context.Context, req pluginapi.AuthRefreshRequ
 		case credentialHealthy, credentialUnknown:
 			// Keep the echoed disabled state: only a definitive rejection
 			// flips it, and never from disabled back to enabled.
+			if health == credentialHealthy {
+				m.clearSubscriptionLog(key)
+			}
+		case credentialUnentitled:
+			// The key is valid but the plan is not: keep the echoed disabled
+			// state (the same key still serves Zen) and make the billing
+			// state visible once per lapse.
+			m.logSubscriptionMissing(key)
 		}
 	}
 	return pluginapi.AuthRefreshResponse{Auth: auth, NextRefreshAfter: time.Now().Add(credentialRefreshInterval)}
@@ -883,8 +915,45 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 				keyFingerprint(entry.Value), rejectedImpact(desiredDisabled)),
 				map[string]any{"key_fingerprint": keyFingerprint(entry.Value), "reason": "credential-rejected", "disabled": desiredDisabled})
 		}
+		if health[i] == credentialHealthy {
+			m.clearSubscriptionLog(entry.Value)
+		}
+		if health[i] == credentialUnentitled {
+			m.logSubscriptionMissing(entry.Value)
+		}
 	}
 	return nil
+}
+
+// logSubscriptionMissing reports a lapsed Go subscription once per key
+// fingerprint. The credential stays enabled on purpose (the same key still
+// serves the pay-as-you-go plan), so this log is the only signal an operator
+// gets; suppressing repeats keeps the 15-minute health loop from flooding the
+// host log while the plan stays cancelled.
+func (m *Manager) logSubscriptionMissing(key string) {
+	fp := keyFingerprint(key)
+	m.subMu.Lock()
+	if m.subLogged == nil {
+		m.subLogged = make(map[string]struct{})
+	}
+	_, seen := m.subLogged[fp]
+	m.subLogged[fp] = struct{}{}
+	m.subMu.Unlock()
+	if seen || m.bridge == nil {
+		return
+	}
+	_ = m.bridge.Log("warn", fmt.Sprintf(
+		"opencode-go: the usage endpoint answered 403 (no active OpenCode Go subscription) for key fingerprint %s; impact: opencode-go models are withdrawn from the catalog and answer 403 while Zen models keep working; action: renew the Go subscription or remove the Go api-keys",
+		fp), map[string]any{"key_fingerprint": fp, "reason": "no-active-subscription", "disabled": false})
+}
+
+// clearSubscriptionLog forgets a key that recovered, so a future lapse logs
+// again instead of being suppressed by history from an earlier one.
+func (m *Manager) clearSubscriptionLog(key string) {
+	fp := keyFingerprint(key)
+	m.subMu.Lock()
+	delete(m.subLogged, fp)
+	m.subMu.Unlock()
 }
 
 // rejectedImpact describes the consequence of a rejected credential.

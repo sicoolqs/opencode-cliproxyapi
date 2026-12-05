@@ -57,6 +57,16 @@ type resolvedExecution struct {
 	tools shared.ResponseTools
 }
 
+// isZenModelID reports whether a client-facing model ID addresses the
+// pay-as-you-go plan. Zen IDs carry the plan's prefix, so a miss for one of
+// them must never be blamed on the Go subscription.
+func isZenModelID(cfg config.Config, id string) bool {
+	if prefix := cfg.PrefixFor(config.PlanZen); prefix != "" {
+		return strings.HasPrefix(id, prefix+"/")
+	}
+	return strings.HasPrefix(id, config.DefaultZenModelPrefix+"/")
+}
+
 // resolveExecution resolves the requested model against the snapshot and
 // extracts the key selected by CPA. A non-nil second return is a ready-made
 // failure envelope.
@@ -78,6 +88,17 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 		rec, found = mgr.Lookup(req.Model)
 	}
 	if !found {
+		// After a lapsed Go subscription the catalog withdraws every
+		// opencode-go model, so a request for one lands here. Reporting
+		// "invalid model" would send the operator hunting for a typo, so say
+		// what actually happened instead.
+		if mgr != nil && mgr.GoSubscriptionMissing() && !isZenModelID(cfg, req.Model) {
+			return nil, classEnvelope(&errclass.Error{
+				Class:      errclass.ClassAuth,
+				Message:    "OpenCode Go subscription required: the Go catalog is not available for this API key; renew the subscription or use an opencode-zen model",
+				StatusCode: http.StatusForbidden,
+			})
+		}
 		return nil, classEnvelope(&errclass.Error{
 			Class:      errclass.ClassInvalidModel,
 			Message:    "model not in routable catalog",

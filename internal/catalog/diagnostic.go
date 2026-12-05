@@ -133,6 +133,23 @@ func collisionDiagnostic(id, reason string) Diagnostic {
 	}
 }
 
+// noSubscriptionDiagnostic reports that the Go catalog answered 403 because
+// the key's workspace has no active Go subscription. It is a warning, not an
+// outage: the Go models were withdrawn from the routable set deliberately.
+func noSubscriptionDiagnostic() Diagnostic {
+	return Diagnostic{
+		Kind:  DiagCatalogShape,
+		Level: DiagnosticLevelWarn,
+		Message: "catalog: the Go catalog answered 403 (no active OpenCode Go subscription); " +
+			"impact: opencode-go models were withdrawn from the routable catalog, Zen models keep serving; " +
+			"action: renew the Go subscription or remove the Go api-keys to stop probing it",
+		Fields: map[string]any{
+			"reason": "no-active-subscription",
+			"impact": "go-models-withdrawn",
+		},
+	}
+}
+
 // shapeDiagnostic reports an upstream catalog shape anomaly.
 func shapeDiagnostic(message, impact string) Diagnostic {
 	return Diagnostic{

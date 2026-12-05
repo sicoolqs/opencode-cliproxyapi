@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -72,6 +73,11 @@ func (m *Manager) FetchQuota(ctx context.Context, req pluginapi.QuotaFetchReques
 	groups := make([]pluginapi.QuotaGroup, 0, 2)
 	if goErr == nil && goGroup != nil {
 		groups = append(groups, *goGroup)
+	} else if goErr != nil && errors.Is(goErr, errGoSubscriptionMissing) {
+		// A lapsed subscription is a definite state, not an outage: show it
+		// instead of an opaque card-level failure, which is indistinguishable
+		// from a transient upstream problem.
+		groups = append(groups, subscriptionMissingGroup())
 	}
 	if zenErr == nil && zenGroup != nil {
 		groups = append(groups, *zenGroup)
@@ -84,10 +90,49 @@ func (m *Manager) FetchQuota(ctx context.Context, req pluginapi.QuotaFetchReques
 	return pluginapi.QuotaFetchResponse{Groups: groups}, nil
 }
 
+// errGoSubscriptionMissing marks the 403 the Go usage endpoint returns when the
+// key is valid but its workspace has no active Go subscription. Only the
+// documented EntitlementError/Account.Disabled bodies qualify; any other 403
+// (WAF page, revoked key reported as 403 by a proxy) stays a plain outage so a
+// transient block cannot be presented as a cancelled plan.
+var errGoSubscriptionMissing = errors.New("go subscription required")
+
+// subscriptionMissingGroup renders the withdrawn Go plan as one explanatory
+// bucket. RemainingFraction stays 1 because there is no ceiling to measure:
+// inventing 0 would render a "quota exhausted" bar for a plan that is simply
+// not attached to the workspace.
+func subscriptionMissingGroup() pluginapi.QuotaGroup {
+	return pluginapi.QuotaGroup{
+		DisplayName: "OpenCode Go",
+		Buckets: []pluginapi.QuotaBucket{{
+			Window:            "subscription",
+			RemainingFraction: 1,
+			Description:       "订阅未生效（OpenCode Go subscription required）· 续订后自动恢复",
+		}},
+	}
+}
+
+// goSubscriptionMissing reports whether a 403 body says the workspace has no
+// active Go subscription.
+func goSubscriptionMissing(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, "opencode go subscription") {
+		return false
+	}
+	return strings.Contains(lower, "required") || strings.Contains(lower, "entitlement") ||
+		strings.Contains(lower, "account.disabled")
+}
+
 // fetchGoQuota reads the subscription usage meters (rolling/weekly/monthly).
 func (m *Manager) fetchGoQuota(ctx context.Context, url, key string) (*pluginapi.QuotaGroup, error) {
 	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{Method: http.MethodGet, URL: url, Headers: http.Header{"Authorization": {"Bearer " + key}, "Accept": {"application/json"}}})
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil {
+		return nil, fmt.Errorf("go usage request failed")
+	}
+	if resp.StatusCode == http.StatusForbidden && goSubscriptionMissing(resp.Body) {
+		return nil, errGoSubscriptionMissing
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("go usage request failed")
 	}
 	group, errNorm := normalizeQuota(resp.Body)

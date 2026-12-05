@@ -12,6 +12,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -222,11 +223,12 @@ type Manager struct {
 	client HostClient
 	// plan is the billing plan this manager's snapshot belongs to.
 	plan config.Plan
-	// zenRaw holds the decoded Zen catalog entries when cfg.Zen.Enabled. The
-	// two catalogs are fetched separately but published as ONE snapshot so a
-	// single lookup space serves both plans.
+	// zenRaw holds the last good decoded Zen catalog entries when
+	// cfg.Zen.Enabled. It is what a FAILED Zen refresh republishes, so a Zen
+	// outage (or a lapsed pay-as-you-go balance) keeps serving the models that
+	// were verified earlier instead of blanking half the snapshot.
 	zenRaw []rawModel
-	// zenFetchedAt is set once the Zen catalog was refreshed successfully.
+	// zenFetched is set once the Zen catalog was refreshed successfully.
 	// Until then a Go-only snapshot is served (Zen is additive).
 	zenFetched bool
 
@@ -266,17 +268,37 @@ func New(cfg config.Config, client HostClient) *Manager {
 // time — e.g. a protocol kill-switch flipped during a catalog outage demotes
 // its routes immediately instead of serving stale routable records until the
 // outage ends.
+//
+// Both plans are seeded. Seeding only the Go entries would silently drop
+// every Zen model for one refresh interval after a reconfigure that happens
+// during an outage, which is exactly when operators reconfigure.
 func (m *Manager) SeedFrom(prev *Manager) {
 	prev.mu.Lock()
 	raw := prev.raw
+	zen := prev.zenRaw
 	prev.mu.Unlock()
+	if m.cfg.Zen.Enabled && len(zen) > 0 {
+		m.swapWith(raw, zen)
+		m.setZenState(zen, true)
+		return
+	}
 	m.swap(raw)
 }
+
+// errNoActiveSubscription is the classified form of the upstream's
+// "no OpenCode Go subscription" 403. It is not an outage: the key is valid
+// but the plan is not, so serving the previous Go snapshot forever would list
+// models that always answer 403.
+var errNoActiveSubscription = errors.New("http 403 (no active subscription)")
 
 // Refresh fetches and swaps the catalog snapshot. On failure it returns a
 // classified, key-free error; the previous snapshot keeps serving while
 // catalog.stale-while-unavailable is enabled, otherwise the routable set
 // is cleared until the next success (FR-002).
+//
+// Plan legs are independent: a failing Go leg no longer aborts before the Zen
+// leg is fetched, and a failing Zen leg republishes the last good Zen entries
+// instead of dropping Zen models from the snapshot.
 func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 	if m.client == nil {
 		// Only direct construction can produce a nil host client
@@ -284,36 +306,94 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 		// classified path instead of panicking inside Do.
 		return m.fail("host client unavailable")
 	}
-	entries, extra, err := m.fetch(ctx, apiKey, m.cfg.CatalogURL)
-	if err != nil {
-		return m.fail(err.Error())
-	}
-	// Zen is additive: a Zen failure must not blank a working Go catalog.
-	// Keep the last good Zen snapshot and report the failure instead.
+	entries, extra, goErr := m.fetch(ctx, apiKey, m.cfg.CatalogURL)
+
+	// Zen is additive: fetch it whatever the Go leg did. A Go failure must
+	// not hide working pay-as-you-go models.
 	var zenEntries []rawModel
 	var zenFailed string
+	zenFetched := false
 	if m.cfg.Zen.Enabled {
 		fetched, zenExtra, zenErr := m.fetch(ctx, apiKey, m.cfg.Zen.CatalogURL)
 		if zenErr != nil {
 			zenFailed = zenErr.Error()
+			zenEntries = m.lastZenRaw()
 		} else {
 			zenEntries = fetched
 			extra = append(extra, zenExtra...)
-			m.mu.Lock()
-			m.zenFetched = true
-			m.mu.Unlock()
+			zenFetched = true
 		}
 	}
+
+	if goErr != nil {
+		if errors.Is(goErr, errNoActiveSubscription) {
+			// Authoritative withdrawal, not an outage: publish an empty Go
+			// plane (the stale policy must not resurrect models the key is
+			// not entitled to) and keep serving Zen.
+			m.swapWith(nil, zenEntries, append(extra, noSubscriptionDiagnostic())...)
+			m.setZenState(zenEntries, zenFetched)
+			return nil
+		}
+		return m.failGo(goErr.Error(), zenEntries, zenFetched, extra)
+	}
+
 	m.swapWith(entries, zenEntries, extra...)
+	m.setZenState(zenEntries, zenFetched)
 	if zenFailed != "" {
-		m.mu.Lock()
-		m.diags = append(m.diags, shapeDiagnostic(
+		m.addDiagnostic(shapeDiagnostic(
 			fmt.Sprintf("catalog: zen catalog refresh failed (%s); impact: the previous zen snapshot keeps serving", zenFailed),
 			"zen-refresh-failed"))
-		m.mu.Unlock()
 		return fmt.Errorf("zen catalog refresh failed: %s", zenFailed)
 	}
 	return nil
+}
+
+// failGo applies the stale policy to the Go plane while still publishing the
+// Zen plane. The previous Go snapshot survives only when
+// catalog.stale-while-unavailable is on; the go models are withdrawn
+// otherwise. No diagnostic is emitted for an ordinary outage — the caller
+// logs the returned error, and the plugin would otherwise re-log on every
+// tick.
+func (m *Manager) failGo(category string, zenEntries []rawModel, zenFetched bool, extra []Diagnostic) error {
+	m.mu.Lock()
+	var goEntries []rawModel
+	if m.cfg.Catalog.StaleWhileUnavailable {
+		goEntries = m.raw
+	}
+	m.mu.Unlock()
+	m.swapWith(goEntries, zenEntries, extra...)
+	m.setZenState(zenEntries, zenFetched)
+	return fmt.Errorf("catalog refresh failed: %s", category)
+}
+
+// lastZenRaw returns the last good Zen entries so a failed Zen refresh can
+// republish them.
+func (m *Manager) lastZenRaw() []rawModel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.zenRaw
+}
+
+// setZenState records a successful Zen fetch for later repair. A failed fetch
+// leaves the stored entries alone so the NEXT failure still has something to
+// republish.
+func (m *Manager) setZenState(entries []rawModel, fetched bool) {
+	if !fetched {
+		return
+	}
+	m.mu.Lock()
+	m.zenRaw = entries
+	m.zenFetched = true
+	m.mu.Unlock()
+}
+
+// addDiagnostic appends one snapshot diagnostic after the snapshot was built
+// (e.g. a Zen leg failure reported alongside a successful Go publish).
+func (m *Manager) addDiagnostic(d Diagnostic) {
+	m.mu.Lock()
+	m.diags = append(m.diags, d)
+	m.warns = append(m.warns, d.Message)
+	m.mu.Unlock()
 }
 
 // fetch retrieves and decodes one catalog document. A non-nil error carries a
@@ -336,6 +416,12 @@ func (m *Manager) fetch(ctx context.Context, apiKey, catalogURL string) ([]rawMo
 		return nil, nil, fmt.Errorf("response exceeds max-response-bytes")
 	}
 	if resp.StatusCode != http.StatusOK {
+		// A 403 is not an outage: the key is accepted but the plan behind it
+		// is not entitled. The Console returns it once a Go subscription
+		// lapses, so it drives withdrawal rather than stale serving.
+		if resp.StatusCode == http.StatusForbidden {
+			return nil, nil, fmt.Errorf("http %d: %w", resp.StatusCode, errNoActiveSubscription)
+		}
 		return nil, nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	var env struct {
@@ -776,4 +862,18 @@ func (m *Manager) Diagnostics() []Diagnostic {
 	out := make([]Diagnostic, len(m.diags))
 	copy(out, m.diags)
 	return out
+}
+
+// GoSubscriptionMissing reports whether the last refresh saw the Go catalog
+// answer 403 for missing entitlement. The executor uses it to turn an opaque
+// "model not in catalog" 404 into an actionable message after a lapse.
+func (m *Manager) GoSubscriptionMissing() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.diags {
+		if d.Fields["reason"] == "no-active-subscription" {
+			return true
+		}
+	}
+	return false
 }

@@ -1,3 +1,25 @@
+## v1.0.2
+
+### 修复
+
+- **退订 OpenCode Go 不再是「黑盒」**：取消订阅后，Go 目录接口返回 `403`（`EntitlementError`）。此前该状态在插件里完全静默，且冷启动会因 Go 目录失败而连带丢掉 Zen 目录。现在：
+  - Go 模型从目录中撤下（不再把永远 403 的模型无限期挂在列表里），**不受 `catalog.stale-while-unavailable` 保护**；
+  - Zen 目录照常刷新并继续服务，两条腿互不短路；
+  - 请求已撤下的 Go 模型返回 `403 auth_failure` 并说明「subscription required」，不再误报 `invalid model`；
+  - 额度卡片显示「订阅未生效」说明分组，而不是整卡报错；
+  - 凭证保持启用（同一把 key 仍在服务 Zen），只记录一条含指纹的 warn 日志。
+- **Zen 快照真正得到保留**：文档一直声称 Zen 刷新失败会保留上一份快照，但 `Manager.zenRaw` 此前只声明未赋值，实际会丢掉 Zen 模型。本次修复，并让 `SeedFrom` 同时播种两个计划平面（否则 outage 期间重配置会让 Zen 模型消失一个刷新周期）。
+- **凭证探测区分 403 的两种含义**：新增 `credentialUnentitled`，只有 `403` + `EntitlementError`/`Account.Disabled`/`OpenCode Go subscription required` 才判为订阅失效；其他 403（WAF、代理注入）仍视为「不确定」，不会把瞬时拦截当成退订。
+
+### 技术说明
+
+- SDK pin：`github.com/router-for-me/CLIProxyAPI/v8 v8.1.8 → v8.1.15`。`pluginabi` 与 `internal/pluginhost` 关键文件字节级一致，`ABIVersion=1` / `SchemaVersion=11` 未变，**宿主下限仍为 v8.1.8**。
+- 插件面唯一变化是加法（`ModelInfo.SupportsDecisions`、`SchedulerPickResponse.Reject*`），本插件不实现 Scheduler / Decisions，不涉及。
+
+### 升级说明
+
+- 直接替换插件产物并重启 CLIProxyAPI 即可。插件 ID、provider、凭证与配置键均未变化，无需迁移。
+
 ## v1.0.1
 
 ### 新增
@@ -37,6 +59,7 @@
 - Zen 余额接口为 `https://opencode.ai/console/api/billing/status`，返回 `availableMicroCents`（1/1,000,000 美分）。该金额以文本形式呈现，因为宿主 `QuotaBucket` 没有货币字段。
 - Zen 目录中非文本模型（embeddings / systemone / videos / transcriptions）会被诊断性排除，与 Go 目录的处理一致。
 - Zen 目录刷新失败不会影响 Go 目录：上一份 Zen 快照继续服务，并输出一条诊断。Go 与 Zen 的失败互相隔离。
+  - 注：v1.0.0/v1.0.1 中「保留上一份 Zen 快照」实际未生效（`zenRaw` 只声明未赋值），v1.0.2 修复。
 - 未配置 `zen:` 段时行为与 v0.2.x 完全一致（仅拉取 Go 目录）。
 
 ### 配置示例

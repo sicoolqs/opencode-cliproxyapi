@@ -272,3 +272,103 @@ func TestQuotaZenFailureKeepsGoMeters(t *testing.T) {
 		t.Fatalf("go meters lost on zen failure: %+v", got.Groups)
 	}
 }
+
+const entitlementQuotaBody = `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`
+
+// quotaManagerWith wires a Manager whose Go usage and Zen balance legs are
+// answered by respond, so each test controls both statuses.
+func quotaManagerWith(t *testing.T, zenEnabled bool, respond func(url string) pluginapi.HTTPResponse) *Manager {
+	t.Helper()
+	f := &fakeCaller{responder: func(_ string, payload []byte) ([]byte, error) {
+		var req pluginapi.HTTPRequest
+		json.Unmarshal(payload, &req)
+		return hostOK(respond(req.URL)), nil
+	}}
+	m := NewManager(NewHostBridge(f.call))
+	cfg := config.Config{BaseURL: "https://go.test", APIKeys: []config.APIKey{{Value: "x"}}}
+	cfg.Endpoints.Usage = "https://go.test/usage"
+	if zenEnabled {
+		cfg.Zen = config.Zen{Enabled: true, BaseURL: "https://zen.test"}
+		cfg.Zen.Endpoints.Balance = "https://zen.test/balance"
+	}
+	m.cfg = cfg
+	return m
+}
+
+func fetchQuotaForTest(t *testing.T, m *Manager) (pluginapi.QuotaFetchResponse, *pluginabi.Envelope) {
+	t.Helper()
+	body, _ := json.Marshal(pluginapi.QuotaFetchRequest{Provider: ProviderID, Attributes: map[string]string{"api_key": "selected"}})
+	raw := mustHandle(t, m, pluginabi.MethodQuotaFetch, body)
+	var env pluginabi.Envelope
+	json.Unmarshal(raw, &env)
+	var got pluginapi.QuotaFetchResponse
+	if env.OK {
+		decodeResult(t, raw, &got)
+	}
+	return got, &env
+}
+
+// TestQuotaSubscriptionMissingIsExplained: after a lapsed Go subscription the
+// Go leg answers 403 EntitlementError. The card must say so instead of showing
+// an opaque "quota upstream request failed" that looks like a transient fault.
+func TestQuotaSubscriptionMissingIsExplained(t *testing.T) {
+	m := quotaManagerWith(t, false, func(url string) pluginapi.HTTPResponse {
+		return pluginapi.HTTPResponse{StatusCode: http.StatusForbidden, Body: []byte(entitlementQuotaBody)}
+	})
+	got, env := fetchQuotaForTest(t, m)
+	if !env.OK {
+		t.Fatalf("subscription lapse must not fail the whole card: %+v", env.Error)
+	}
+	if len(got.Groups) != 1 || got.Groups[0].DisplayName != "OpenCode Go" {
+		t.Fatalf("groups = %+v", got.Groups)
+	}
+	bucket := got.Groups[0].Buckets[0]
+	if bucket.Window != "subscription" || !strings.Contains(bucket.Description, "订阅未生效") {
+		t.Errorf("unexpected lapse bucket: %+v", bucket)
+	}
+	// No ceiling exists for a cancelled plan; a 0 fraction would render a
+	// "quota exhausted" bar for a billing state.
+	if bucket.RemainingFraction != 1 {
+		t.Errorf("fraction = %v, want 1", bucket.RemainingFraction)
+	}
+}
+
+// TestQuotaSubscriptionMissingKeepsZenBalance: the lapse group must not shadow
+// the pay-as-you-go balance, which is still readable with the same key.
+func TestQuotaSubscriptionMissingKeepsZenBalance(t *testing.T) {
+	m := quotaManagerWith(t, true, func(url string) pluginapi.HTTPResponse {
+		if url == "https://zen.test/balance" {
+			return pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"availableMicroCents":"250000000","billingMode":"prepaid"}`)}
+		}
+		return pluginapi.HTTPResponse{StatusCode: http.StatusForbidden, Body: []byte(entitlementQuotaBody)}
+	})
+	got, env := fetchQuotaForTest(t, m)
+	if !env.OK {
+		t.Fatalf("card failed: %+v", env.Error)
+	}
+	if len(got.Groups) != 2 {
+		t.Fatalf("groups = %d, want the lapse notice plus the zen balance: %+v", len(got.Groups), got.Groups)
+	}
+	if got.Groups[0].DisplayName != "OpenCode Go" || got.Groups[1].DisplayName != "OpenCode Zen" {
+		t.Errorf("group order/names = %q, %q", got.Groups[0].DisplayName, got.Groups[1].DisplayName)
+	}
+	if !strings.Contains(got.Groups[1].Buckets[0].Description, "$2.5") {
+		t.Errorf("zen balance lost: %+v", got.Groups[1].Buckets[0])
+	}
+}
+
+// TestQuotaOtherForbiddenStaysOpaque: a 403 that does not name the missing
+// entitlement (WAF page, proxy-injected block) must NOT be presented as a
+// cancelled plan.
+func TestQuotaOtherForbiddenStaysOpaque(t *testing.T) {
+	m := quotaManagerWith(t, false, func(url string) pluginapi.HTTPResponse {
+		return pluginapi.HTTPResponse{StatusCode: http.StatusForbidden, Body: []byte("<html>blocked by waf</html>")}
+	})
+	got, env := fetchQuotaForTest(t, m)
+	if env.OK || env.Error.Code != "quota_failure" {
+		t.Fatalf("opaque 403 accepted as a lapse: %+v", env)
+	}
+	if len(got.Groups) != 0 {
+		t.Errorf("groups fabricated: %+v", got.Groups)
+	}
+}

@@ -157,3 +157,167 @@ func (c *failingZenClient) Do(_ context.Context, req pluginapi.HTTPRequest) (plu
 	body, _ := json.Marshal(map[string]any{"data": data})
 	return pluginapi.HTTPResponse{StatusCode: 200, Body: body}, nil
 }
+
+// scriptedClient answers each plan with a per-plan scripted result so a test
+// can fail one leg independently of the other.
+type scriptedClient struct {
+	goStatus, zenStatus int
+	goBody, zenBody     string
+	urls                []string
+}
+
+func (c *scriptedClient) Do(_ context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	c.urls = append(c.urls, req.URL)
+	if strings.Contains(req.URL, "/inference/go/") {
+		return pluginapi.HTTPResponse{StatusCode: c.goStatus, Body: []byte(c.goBody)}, nil
+	}
+	if strings.Contains(req.URL, "/inference/v1/") {
+		return pluginapi.HTTPResponse{StatusCode: c.zenStatus, Body: []byte(c.zenBody)}, nil
+	}
+	return pluginapi.HTTPResponse{StatusCode: 404}, nil
+}
+
+const entitlementBody = `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`
+
+// TestGoSubscriptionLapseWithdrawsGoKeepsZen is the cancellation contract: the
+// Go catalog answers 403 for a lapsed subscription, which must withdraw the Go
+// models (stale serving would list models that always 403) while leaving the
+// pay-as-you-go catalog untouched.
+func TestGoSubscriptionLapseWithdrawsGoKeepsZen(t *testing.T) {
+	cfg := zenEnabledConfig()
+	client := &scriptedClient{
+		goStatus: 200, goBody: `{"data":[{"id":"glm-5.3","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+		zenStatus: 200, zenBody: `{"data":[{"id":"zen-only","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+	}
+	m := New(cfg, client)
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Models()) != 2 {
+		t.Fatalf("prime models = %d, want 2", len(m.Models()))
+	}
+
+	client.goStatus, client.goBody = 403, entitlementBody
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatalf("lapse must not be an outage: %v", err)
+	}
+	if _, ok := m.Lookup("opencode-go/glm-5.3"); ok {
+		t.Error("go model survived withdrawal")
+	}
+	if _, ok := m.Lookup("opencode-zen/zen-only"); !ok {
+		t.Error("zen model lost when the go leg 403ed")
+	}
+	if !m.GoSubscriptionMissing() {
+		t.Error("subscription lapse not recorded")
+	}
+	var warned bool
+	for _, d := range m.Diagnostics() {
+		if d.Kind == DiagCatalogShape && d.Fields["reason"] == "no-active-subscription" {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("no subscription diagnostic in %+v", m.Diagnostics())
+	}
+}
+
+// TestGoOutageKeepsStaleGoAndRefreshesZen: a genuine Go outage still serves the
+// stale Go snapshot (unchanged policy) but no longer blocks the Zen leg.
+func TestGoOutageKeepsStaleGoAndRefreshesZen(t *testing.T) {
+	cfg := zenEnabledConfig()
+	client := &scriptedClient{
+		goStatus: 200, goBody: `{"data":[{"id":"glm-5.3","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+		zenStatus: 200, zenBody: `{"data":[{"id":"zen-old","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+	}
+	m := New(cfg, client)
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	client.goStatus, client.goBody = 503, "down"
+	client.zenBody = `{"data":[{"id":"zen-new","api":{"chat-completions":{"base_url":"https://x"}}}]}`
+	if err := m.Refresh(context.Background(), "k"); err == nil {
+		t.Fatal("go outage must still be reported")
+	}
+	if _, ok := m.Lookup("opencode-go/glm-5.3"); !ok {
+		t.Error("stale go snapshot lost on an outage")
+	}
+	// The Zen leg must have been fetched and applied despite the Go failure.
+	if _, ok := m.Lookup("opencode-zen/zen-new"); !ok {
+		t.Errorf("zen leg not refreshed during a go outage: %+v", m.Models())
+	}
+	if m.GoSubscriptionMissing() {
+		t.Error("an outage must not be reported as a subscription lapse")
+	}
+}
+
+// TestZenFailureRepublishesLastZenSnapshot pins the documented behavior that
+// the AGENTS.md claimed but the code did not implement.
+func TestZenFailureRepublishesLastZenSnapshot(t *testing.T) {
+	cfg := zenEnabledConfig()
+	client := &scriptedClient{
+		goStatus: 200, goBody: `{"data":[{"id":"glm-5.3","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+		zenStatus: 200, zenBody: `{"data":[{"id":"zen-only","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+	}
+	m := New(cfg, client)
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	client.zenStatus, client.zenBody = 503, "down"
+	if err := m.Refresh(context.Background(), "k"); err == nil {
+		t.Fatal("zen outage must be reported")
+	}
+	if _, ok := m.Lookup("opencode-zen/zen-only"); !ok {
+		t.Errorf("previous zen snapshot was dropped on a zen outage: %+v", m.Models())
+	}
+	if _, ok := m.Lookup("opencode-go/glm-5.3"); !ok {
+		t.Error("go models lost on a zen outage")
+	}
+}
+
+// TestGoLapseColdStartStillServesZen covers the boot path: with no previous
+// snapshot and a lapsed subscription the plugin must still publish Zen.
+func TestGoLapseColdStartStillServesZen(t *testing.T) {
+	cfg := zenEnabledConfig()
+	client := &scriptedClient{
+		goStatus: 403, goBody: entitlementBody,
+		zenStatus: 200, zenBody: `{"data":[{"id":"zen-only","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+	}
+	m := New(cfg, client)
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatalf("cold start after a lapse must not fail: %v", err)
+	}
+	if _, ok := m.Lookup("opencode-zen/zen-only"); !ok {
+		t.Fatalf("zen catalog not published on cold start: %+v", m.Models())
+	}
+	if len(m.Models()) != 1 {
+		t.Errorf("models = %d, want the zen snapshot only", len(m.Models()))
+	}
+	if len(client.urls) != 2 {
+		t.Errorf("fetched %v, want both catalogs", client.urls)
+	}
+}
+
+// TestSeedFromSeedsZenPlane: a reconfigure during an outage must not drop the
+// Zen models for one refresh interval.
+func TestSeedFromSeedsZenPlane(t *testing.T) {
+	cfg := zenEnabledConfig()
+	client := &scriptedClient{
+		goStatus: 200, goBody: `{"data":[{"id":"glm-5.3","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+		zenStatus: 200, zenBody: `{"data":[{"id":"zen-only","api":{"chat-completions":{"base_url":"https://x"}}}]}`,
+	}
+	prev := New(cfg, client)
+	if err := prev.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := New(cfg, &scriptedClient{goStatus: 503, zenStatus: 503})
+	fresh.SeedFrom(prev)
+	if _, ok := fresh.Lookup("opencode-zen/zen-only"); !ok {
+		t.Errorf("zen plane not seeded: %+v", fresh.Models())
+	}
+	if _, ok := fresh.Lookup("opencode-go/glm-5.3"); !ok {
+		t.Error("go plane not seeded")
+	}
+}

@@ -232,3 +232,96 @@ func TestMaterializeInconclusiveProbePreservesState(t *testing.T) {
 		t.Fatalf("inconclusive probe rewrote credentials: %d saves", got)
 	}
 }
+
+// TestProbeCredentialSubscriptionLapse feeds the probe the documented 403 body
+// and asserts the resulting health, which decides whether a key is disabled.
+func TestProbeCredentialSubscriptionLapse(t *testing.T) {
+	const entitlement = `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`
+	for _, tt := range []struct {
+		name   string
+		status int
+		body   string
+		want   credentialHealth
+	}{
+		{"entitlement 403", http.StatusForbidden, entitlement, credentialUnentitled},
+		{"account disabled 403", http.StatusForbidden, `{"error":{"code":"Account.Disabled","message":"An active OpenCode Go subscription is required to use Go models."}}`, credentialUnentitled},
+		{"other 403", http.StatusForbidden, "<html>waf</html>", credentialUnknown},
+		{"401", http.StatusUnauthorized, `{"error":{"type":"AuthError"}}`, credentialRejected},
+		{"200", http.StatusOK, `{"usage":{}}`, credentialHealthy},
+		{"500", http.StatusInternalServerError, "boom", credentialUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeCaller{responder: func(_ string, _ []byte) ([]byte, error) {
+				return hostOK(pluginapi.HTTPResponse{StatusCode: tt.status, Body: []byte(tt.body)}), nil
+			}}
+			m := NewManager(NewHostBridge(f.call))
+			cfg := config.Config{BaseURL: "https://go.test"}
+			if got := m.probeCredential(context.Background(), cfg, "sk-probe"); got != tt.want {
+				t.Fatalf("health = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMaterializeKeepsUnentitledCredentialEnabled: a lapsed subscription must
+// NOT disable the credential (the same key still serves Zen); it must log once
+// and only once until the key recovers.
+func TestMaterializeKeepsUnentitledCredentialEnabled(t *testing.T) {
+	const entitlement = `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`
+	respond := func(_ string, _ []byte) ([]byte, error) {
+		return hostOK(pluginapi.HTTPResponse{StatusCode: http.StatusForbidden, Body: []byte(entitlement)}), nil
+	}
+	cfg := testConfig(t, "api-keys:\n  - value: sk-lapsed\n    name: Lapsed\n")
+	f := &fakeCaller{responder: respond}
+	m := NewManager(NewHostBridge(f.call))
+	for i := 0; i < 2; i++ {
+		if err := m.materializeAuthRecords(context.Background(), cfg); err != nil {
+			t.Fatalf("materialize %d: %v", i, err)
+		}
+	}
+	if saved := savedCredentials(t, f); saved["sk-lapsed"].Disabled {
+		t.Errorf("lapsed-subscription credential disabled: %+v", saved["sk-lapsed"])
+	}
+	var logs int
+	for _, call := range f.callsOf(pluginabi.MethodHostLog) {
+		blob := string(call.payload)
+		if !strings.Contains(blob, "no active OpenCode Go subscription") {
+			continue
+		}
+		logs++
+		if strings.Contains(blob, "sk-lapsed") {
+			t.Fatalf("log leaks the key: %s", blob)
+		}
+	}
+	if logs != 1 {
+		t.Errorf("subscription-lapse logs = %d, want exactly 1 across two runs", logs)
+	}
+}
+
+// TestMaterializeRelapseLogsAgain: once the key recovers, a later lapse must
+// log again instead of staying suppressed forever.
+func TestMaterializeRelapseLogsAgain(t *testing.T) {
+	const entitlement = `{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`
+	status := http.StatusForbidden
+	f := &fakeCaller{responder: func(_ string, _ []byte) ([]byte, error) {
+		return hostOK(pluginapi.HTTPResponse{StatusCode: status, Body: []byte(entitlement)}), nil
+	}}
+	cfg := testConfig(t, "api-keys:\n  - value: sk-cycle\n")
+	m := NewManager(NewHostBridge(f.call))
+	runs := []int{http.StatusForbidden, http.StatusOK, http.StatusForbidden}
+	for i, st := range runs {
+		status = st
+		if err := m.materializeAuthRecords(context.Background(), cfg); err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+	}
+	var logs int
+	for _, call := range f.callsOf(pluginabi.MethodHostLog) {
+		if strings.Contains(string(call.payload), "no active OpenCode Go subscription") {
+			logs++
+		}
+	}
+	if logs != 2 {
+		t.Errorf("lapse logs = %d, want 2 (one per lapse)", logs)
+	}
+}
