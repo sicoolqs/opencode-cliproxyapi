@@ -38,7 +38,7 @@ const authIDPrefix = "opencode-key-"
 // stay the bare plugin ID. The management UI title is pluginDisplayName.
 const (
 	pluginName    = "opencode-cliproxyapi"
-	pluginVersion = "1.0.2"
+	pluginVersion = "1.0.3"
 )
 
 // Display metadata for the management plugin list. CPAMC titles the row with

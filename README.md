@@ -42,10 +42,22 @@ OpenCode Go 的模型分布在多种 API 协议上（OpenAI Chat Completions、A
 
 ## 环境要求
 
-- **CLIProxyAPI**：`v8.1.8+`（插件声明 `SchemaVersion 11`；本项目以 v8.1.15 为构建/审计基线）
+- **CLIProxyAPI**：`v8.1.18+`（插件声明 `SchemaVersion 12`；v8.1.18 之前宿主会拒绝加载，见「版本兼容」）
 - **Go 工具链**：Go 1.26.7+（C-shared 构建模式需要开启 CGO）
 
-> 兼容性验证基线：CLIProxyAPI `v8.0.56`、Claude Code `2.1.318`（Release 构建，Windows amd64）。插件 ABI 为 1，注册 schema 由 CPA SDK 自动上报。
+> 兼容性验证基线：CLIProxyAPI `v8.1.18`（插件 ABI 1 / Schema 12）。宿主必须是 `v8.1.18` 或更高——CPA 会拒绝加载 schema 高于自身的插件，在旧宿主上表现为 `plugin schema version 12 is not supported` 且模型全部消失。
+
+## 版本兼容
+
+插件声明的 `SchemaVersion` 来自编译时依赖的 CPA SDK 版本。CPA 的加载规则是「宿主 Schema ≥ 插件 Schema」，因此：
+
+| 插件 | 宿主 | 结果 |
+|---|---|---|
+| Schema 12（1.0.3+） | ≥ v8.1.18 | 正常加载 |
+| Schema 12（1.0.3+） | ≤ v8.1.15 | ❌ 拒绝加载 |
+| Schema 11（≤ 1.0.2） | v8.1.18 | 正常加载（向后兼容） |
+
+**升级顺序必须宿主先行**：先升级 CPA 镜像到 v8.1.18 并重启验证，再换新插件产物。反过来会造成插件不被加载、接口无模型。
 
 ## 构建
 

@@ -1,3 +1,24 @@
+## v1.0.3
+
+### ⚠️ 升级前必读：宿主必须先升级
+
+本版本将 SDK pin 升到 CPA `v8.1.18`，插件声明的 `SchemaVersion` 从 11 变为 **12**。CPA 的规则是「宿主 Schema ≥ 插件 Schema」，所以：
+
+- **v8.1.18 之前的宿主会拒绝加载本插件**，日志报 `plugin schema version 12 is not supported`，接口上模型会全部消失。
+- 正确顺序：先升级 CPA 镜像到 `v8.1.18+` 并重启确认插件列表正常，再替换插件产物。
+- 若暂时无法升级宿主，请继续使用 `v1.0.2`（Schema 11，在 v8.1.18 上同样可用）。
+
+### 技术说明
+
+- SDK pin：`github.com/router-for-me/CLIProxyAPI/v8 v8.1.15 → v8.1.18`，代码零改动（`go.mod`/`go.sum` 为唯一变更）。
+- `ABIVersion` 仍为 1；`SchemaVersion` 11 → 12，新增 compaction 相关常量与方法名，**无任何已有结构体改动**。
+- v8.1.18 新增的 Responses compaction 接管（`compaction.compact/seal/expand`）与 usage measurements 对两种计划透明：本插件不声明 `compaction_provider`，标准 Executor 路径不受影响。
+- 从 v8.1.18 起宿主对 `host.stream.emit/close` 增加调用方身份校验；插件在 C ABI 边界携带的身份与 stream 打开者一致，实测流式输出正常。
+
+### 升级说明
+
+- 只改插件产物，插件 ID、provider、凭证与配置键均未变化，无需迁移。
+
 ## v1.0.2
 
 ### 修复

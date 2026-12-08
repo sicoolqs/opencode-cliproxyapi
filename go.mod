@@ -3,7 +3,7 @@ module opencode-cliproxyapi
 go 1.26.10
 
 require (
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.15
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.18
 	gopkg.in/yaml.v3 v3.0.1
 )
 
