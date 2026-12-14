@@ -192,6 +192,7 @@ plugins:
 | `responses-url` | `string` | `https://opencode.ai/inference/go/openai/v1/responses` | OpenAI Responses 端点。 |
 | `google-url` | `string` | `https://opencode.ai/inference/go/google/v1beta` | Google generateContent 基地址（模型路径按请求追加）。 |
 | `usage-url` | `string` | `https://opencode.ai/zen/go/v1/usage` | 配额用量端点。官方文档未记载 usage 接口，故保留已验证地址，不按 URL 规律迁移。 |
+| `account-url` | `string` | `https://opencode.ai/console/api/v2/me` | 账号身份端点。返回的账号邮箱会显示在「认证文件」卡片的标题位置（替代文件名），账号 ID 绝不会被存储或显示。每个 Key 只在缺失邮箱时查询一次，成功后写入凭证文件。设为空字符串可关闭查询。 |
 | `base-url` | `string` | *（不设置）* | **兼容项**。显式设置时改用单一基地址布局：目录 `{base}/models`、chat `{base}/chat/completions`、messages `{base}/messages`、responses `{base}/responses`、usage `{base}/usage`。所有 URL 必须是合法 HTTPS（`allow-http: true` 时可为 HTTP），且不带查询参数、fragment、userinfo。 |
 | `model-prefix.enabled` | `bool` | `true` | 为 `true` 时客户端模型名为 `<prefix>/<model>`；为 `false` 时使用裸模型 ID。 |
 | `model-prefix.value` | `string` | `opencode-go` | 开启前缀时的服务商前缀字符串。 |

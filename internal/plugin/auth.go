@@ -53,6 +53,7 @@ func (p authProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseReques
 		ID       string `json:"id"`
 		Label    string `json:"label"`
 		APIKey   string `json:"api_key"`
+		Email    string `json:"email"`
 		Disabled bool   `json:"disabled"`
 	}
 	if err := json.Unmarshal(req.RawJSON, &raw); err != nil {
@@ -74,8 +75,16 @@ func (p authProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseReques
 		raw.ID = req.FileName
 	}
 	debugTrace("auth parse handled provider=%s file=%s id=%s api_key_present=%t api_key_length=%d", req.Provider, req.FileName, raw.ID, strings.TrimSpace(raw.APIKey) != "", len(raw.APIKey))
+	// The account email rides in Metadata so the host surfaces it on the
+	// credential card (the host's authEmail reads Metadata["email"], and the
+	// CPAMC auth-files card prefers email over the file name as its title).
+	// Metadata is presentation only: the auth ID stays the key hash.
+	metadata := map[string]any{}
+	if email := strings.TrimSpace(raw.Email); email != "" {
+		metadata["email"] = email
+	}
 	return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{
-		Provider: ProviderID, ID: raw.ID, FileName: req.FileName, Label: accountLabel(p.cfg, raw.APIKey, raw.Label, 0), StorageJSON: req.RawJSON, Disabled: raw.Disabled,
+		Provider: ProviderID, ID: raw.ID, FileName: req.FileName, Label: accountLabel(p.cfg, raw.APIKey, raw.Label, 0), StorageJSON: req.RawJSON, Metadata: metadata, Disabled: raw.Disabled,
 		Attributes: map[string]string{
 			"api_key": raw.APIKey,
 			// Reported so host-driven refreshes (error-driven retry, manual

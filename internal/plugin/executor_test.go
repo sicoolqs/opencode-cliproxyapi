@@ -144,6 +144,15 @@ func upstreamRouter(t *testing.T, bodies map[string]string) func(string, []byte)
 				Body:       []byte(`{"usage":{}}`),
 			}), nil
 		}
+		// Register also resolves the account identity once per key; an empty
+		// mailbox document records no email and changes nothing else.
+		if strings.HasSuffix(url, "/me") {
+			return hostOK(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"workspace":{"name":""},"credential":{"kind":"personal_key","user":{}}}`),
+			}), nil
+		}
 		t.Errorf("no canned upstream for url %v", url)
 		return hostErr("test", "unrouted"), nil
 	}
@@ -730,6 +739,10 @@ func TestExecuteMessagesUpstreamStatusClassified(t *testing.T) {
 		if method == pluginabi.MethodHostHTTPDo && strings.HasSuffix(url, "/usage") {
 			// Credential probes during register are healthy here.
 			return hostOK(pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"usage":{}}`)}), nil
+		}
+		if method == pluginabi.MethodHostHTTPDo && strings.HasSuffix(url, "/me") {
+			// Account identity lookup during register: no mailbox, no effect.
+			return hostOK(pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"workspace":{},"credential":{"user":{}}}`)}), nil
 		}
 		if method == pluginabi.MethodHostHTTPDo && strings.HasSuffix(url, "/messages") {
 			return hostOK(pluginapi.HTTPResponse{StatusCode: http.StatusServiceUnavailable, Body: []byte("nope")}), nil

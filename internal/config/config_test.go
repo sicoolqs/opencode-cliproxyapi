@@ -73,6 +73,47 @@ usage-url: https://gw.test/v1/usage
 	}
 }
 
+// The account identity endpoint defaults on BOTH layouts (it lives on the
+// Console API root, so it cannot be derived from either base), can be
+// overridden, and an explicit empty value opts out of the lookup.
+func TestLoadAccountURL(t *testing.T) {
+	def, err := Load([]byte(withKey))
+	if err != nil {
+		t.Fatalf("default load: %v", err)
+	}
+	if def.Endpoints.Account != DefaultAccountURL {
+		t.Errorf("default account = %q, want %q", def.Endpoints.Account, DefaultAccountURL)
+	}
+
+	legacy, err := Load([]byte(withKey + "base-url: https://mirror.test/zen/go/v1\n"))
+	if err != nil {
+		t.Fatalf("legacy load: %v", err)
+	}
+	if legacy.Endpoints.Account != DefaultAccountURL {
+		t.Errorf("legacy account = %q, want the Console default", legacy.Endpoints.Account)
+	}
+
+	overridden, err := Load([]byte(withKey + "account-url: https://mirror.test/console/api/v2/me/\n"))
+	if err != nil {
+		t.Fatalf("override load: %v", err)
+	}
+	if overridden.Endpoints.Account != "https://mirror.test/console/api/v2/me" {
+		t.Errorf("override account = %q (trailing slash must be trimmed)", overridden.Endpoints.Account)
+	}
+
+	optedOut, err := Load([]byte(withKey + "account-url: \"\"\n"))
+	if err != nil {
+		t.Fatalf("opt-out load: %v", err)
+	}
+	if optedOut.Endpoints.Account != "" {
+		t.Errorf("opt-out account = %q, want empty", optedOut.Endpoints.Account)
+	}
+
+	if _, err := Load([]byte("account-url: http://console.test/api/v2/me\n" + withKey)); err == nil {
+		t.Error("Load accepted a plain-http account-url")
+	}
+}
+
 func TestLoadRejectsInvalidEndpointURLs(t *testing.T) {
 	for _, doc := range []string{
 		"messages-url: http://gw.test/v1/messages\n" + withKey,

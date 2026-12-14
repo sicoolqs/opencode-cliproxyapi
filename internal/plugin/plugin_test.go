@@ -434,7 +434,7 @@ func TestRegisterSuccessPublishesModels(t *testing.T) {
 		t.Fatalf("schema_version = %d, want %d", reg.SchemaVersion, pluginabi.SchemaVersion)
 	}
 	if reg.Metadata.Name != pluginDisplayName || reg.Metadata.Version != pluginVersion ||
-		len(reg.Metadata.ConfigFields) != 19 {
+		len(reg.Metadata.ConfigFields) != 20 {
 		t.Fatalf("metadata wrong: %+v", reg.Metadata)
 	}
 	if !reg.Capabilities.ModelProvider || !reg.Capabilities.AuthProvider {
@@ -509,6 +509,7 @@ func TestRegistrationConfigFields(t *testing.T) {
 		{"responses-url", pluginapi.ConfigFieldTypeString},
 		{"google-url", pluginapi.ConfigFieldTypeString},
 		{"usage-url", pluginapi.ConfigFieldTypeString},
+		{"account-url", pluginapi.ConfigFieldTypeString},
 		{"model-prefix", pluginapi.ConfigFieldTypeObject},
 		{"catalog", pluginapi.ConfigFieldTypeObject},
 		{"protocols", pluginapi.ConfigFieldTypeObject},

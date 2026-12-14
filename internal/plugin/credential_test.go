@@ -49,6 +49,7 @@ type savedCredential struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
 	APIKey   string `json:"api_key"`
+	Email    string `json:"email"`
 	Disabled bool   `json:"disabled"`
 }
 

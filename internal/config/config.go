@@ -65,6 +65,12 @@ const (
 	// DefaultZenBalanceURL is the account balance endpoint. It returns
 	// billing status (availableMicroCents), not usage windows.
 	DefaultZenBalanceURL = "https://opencode.ai/console/api/billing/status"
+	// DefaultAccountURL is the Console identity endpoint (GET /api/v2/me,
+	// access "any_key"): it answers the account email behind an API key so
+	// the credential card can name the account instead of a file label.
+	// Account IDs (user.id / key_id) are read from this document and
+	// deliberately dropped — they are never stored or displayed.
+	DefaultAccountURL = "https://opencode.ai/console/api/v2/me"
 )
 
 // Endpoints holds the per-protocol upstream URLs. Each protocol has its own
@@ -85,6 +91,11 @@ type Endpoints struct {
 	// no shape with Usage: the upstream returns billing status in
 	// micro-cents, not window percentages.
 	Balance string
+	// Account is the Console identity endpoint. It is plan-agnostic (one
+	// credential identifies one account) and answers the account email that
+	// the credential card displays. Empty disables the identity lookup and
+	// leaves the card on the file label.
+	Account string
 }
 
 // Zen is the pay-as-you-go endpoint set. It is configured independently of the
@@ -194,6 +205,7 @@ type rawConfig struct {
 	ResponsesURL       *string                  `yaml:"responses-url"`
 	GoogleURL          *string                  `yaml:"google-url"`
 	UsageURL           *string                  `yaml:"usage-url"`
+	AccountURL         *string                  `yaml:"account-url"`
 	ModelPrefix        rawPrefix                `yaml:"model-prefix"`
 	APIKeys            []rawKey                 `yaml:"api-keys"`
 	APIKeysFile        *string                  `yaml:"api-keys-file"`
@@ -349,6 +361,7 @@ func Load(yamlBytes []byte) (Config, error) {
 			Messages:        joinLegacy(c.BaseURL, "/v1/messages"),
 			Responses:       joinLegacy(c.BaseURL, "/v1/responses"),
 			Usage:           c.BaseURL + "/usage",
+			Account:         DefaultAccountURL,
 		}
 	} else {
 		c.CatalogURL = DefaultCatalogURL
@@ -358,6 +371,7 @@ func Load(yamlBytes []byte) (Config, error) {
 			Responses:       DefaultResponsesURL,
 			Google:          DefaultGoogleBaseURL,
 			Usage:           DefaultUsageURL,
+			Account:         DefaultAccountURL,
 		}
 	}
 	trimOverride(&c.CatalogURL, raw.CatalogURL)
@@ -366,6 +380,11 @@ func Load(yamlBytes []byte) (Config, error) {
 	trimOverride(&c.Endpoints.Responses, raw.ResponsesURL)
 	trimOverride(&c.Endpoints.Google, raw.GoogleURL)
 	trimOverride(&c.Endpoints.Usage, raw.UsageURL)
+	// The identity endpoint is not derivable from either plan base (it lives
+	// on the Console API root), so both layouts default to it. An explicit
+	// empty account-url opts out of the lookup and leaves the card label as
+	// the file label.
+	trimOverrideAllowEmpty(&c.Endpoints.Account, raw.AccountURL)
 	// Zen layout is always populated so validation can reject a bad URL even
 	// while the plan stays disabled; Enabled alone decides registration.
 	c.Zen = defaultZen(raw.Zen)
@@ -434,6 +453,14 @@ func defaultZen(raw *rawZen) Zen {
 func trimOverride(dst *string, p *string) {
 	if p != nil {
 		*dst = strings.TrimRight(*p, "/")
+	}
+}
+
+// trimOverrideAllowEmpty is trimOverride for endpoints whose empty value is a
+// meaningful "off" rather than a missing setting.
+func trimOverrideAllowEmpty(dst *string, p *string) {
+	if p != nil {
+		*dst = strings.TrimRight(strings.TrimSpace(*p), "/")
 	}
 }
 
@@ -514,6 +541,13 @@ func (c Config) validate() error {
 	}
 	if err := validateURL("usage-url", c.Endpoints.Usage, c.AllowHTTP); err != nil {
 		return err
+	}
+	// account-url is optional in the other direction: an explicit empty
+	// value disables the identity lookup, so validation only runs when set.
+	if c.Endpoints.Account != "" {
+		if err := validateURL("account-url", c.Endpoints.Account, c.AllowHTTP); err != nil {
+			return err
+		}
 	}
 	// Zen URLs are validated whenever the block is present, even if disabled:
 	// a typo must surface at load instead of at the first Zen request after an

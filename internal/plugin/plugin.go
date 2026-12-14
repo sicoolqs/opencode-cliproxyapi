@@ -38,7 +38,7 @@ const authIDPrefix = "opencode-key-"
 // stay the bare plugin ID. The management UI title is pluginDisplayName.
 const (
 	pluginName    = "opencode-cliproxyapi"
-	pluginVersion = "1.0.3"
+	pluginVersion = "1.0.4"
 )
 
 // Display metadata for the management plugin list. CPAMC titles the row with
@@ -271,6 +271,11 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Name:        "usage-url",
 			Type:        pluginapi.ConfigFieldTypeString,
 			Description: "Optional quota usage endpoint (default: https://opencode.ai/zen/go/v1/usage).",
+		},
+		{
+			Name:        "account-url",
+			Type:        pluginapi.ConfigFieldTypeString,
+			Description: "Optional Console identity endpoint (default: https://opencode.ai/console/api/v2/me). Its response names the account email shown on the credential card; account IDs are never stored. Set to an empty value to disable the lookup.",
 		},
 		{
 			Name:        "model-prefix",
@@ -635,6 +640,7 @@ type authFileRecord struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
 	APIKey   string `json:"api_key"`
+	Email    string `json:"email,omitempty"`
 	Disabled bool   `json:"disabled,omitempty"`
 }
 
@@ -767,6 +773,10 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 		name     string
 		path     string
 		disabled bool
+		// email is the account email persisted in the file record. It is what
+		// ParseAuth republishes into Metadata so the credential card names the
+		// account instead of the file label.
+		email string
 	}
 	existing := make(map[string]existingAuth, len(entries))
 	reserved := make(map[string]struct{}, len(entries)*2)
@@ -810,6 +820,19 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 				reserved[rec.name] = struct{}{}
 			}
 			rec.disabled = rec.disabled || fileRec.Disabled
+			rec.email = strings.TrimSpace(fileRec.Email)
+		} else if filepath.IsAbs(rec.path) {
+			// Presentation-only read: the stored account email decides whether
+			// a /me lookup is needed at all, so a well-formed record must be
+			// read too — otherwise the lookup would repeat on every 15-minute
+			// cycle. Tolerant on failure: a missing email only costs one
+			// lookup next cycle, never a credential error.
+			if raw, readErr := os.ReadFile(rec.path); readErr == nil {
+				var fileRec authFileRecord
+				if json.Unmarshal(raw, &fileRec) == nil {
+					rec.email = strings.TrimSpace(fileRec.Email)
+				}
+			}
 		}
 		if id == "" {
 			continue
@@ -895,10 +918,26 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 					_ = m.bridge.Log("warn", "opencode-go: failed to enable credential", map[string]any{"file": rec.name})
 				}
 			}
-		} else {
+		}
+		// Resolve the account email once per key: the stored value wins, a
+		// fresh /me lookup fills the gap. The lookup only runs while the
+		// email is missing (one call per key across the credential's life),
+		// so the 15-minute loop never repeats it once the file carries one.
+		email := rec.email
+		if resolved := m.resolveAccountEmail(ctx, cfg, entry.Value, email); resolved != email {
+			email = resolved
+			if exists {
+				if err := m.setAuthEmail(ctx, rec.name, rec.path, email); err != nil {
+					// Presentation-only: a failed backfill keeps the file
+					// label on the card and retries on the next run.
+					_ = m.bridge.Log("warn", "opencode-go: failed to persist account email", map[string]any{"file": rec.name})
+				}
+			}
+		}
+		if !exists {
 			name := availableAuthName(label, reserved)
 			record, marshalErr := json.Marshal(authFileRecord{
-				Type: ProviderID, ID: id, Label: label, APIKey: entry.Value, Disabled: desiredDisabled,
+				Type: ProviderID, ID: id, Label: label, APIKey: entry.Value, Email: email, Disabled: desiredDisabled,
 			})
 			if marshalErr != nil {
 				return fmt.Errorf("build auth record")
@@ -907,7 +946,7 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 				return err
 			}
 			reserved[name] = struct{}{}
-			debugTrace("auth materialized id=%s file=%s disabled=%t", id, name, desiredDisabled)
+			debugTrace("auth materialized id=%s file=%s disabled=%t email_present=%t", id, name, desiredDisabled, email != "")
 		}
 		if health[i] == credentialRejected {
 			_ = m.bridge.Log("error", fmt.Sprintf(
@@ -982,6 +1021,37 @@ func (m *Manager) setAuthDisabled(ctx context.Context, name, path string, disabl
 		record["disabled"] = true
 	} else {
 		delete(record, "disabled")
+	}
+	updated, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(name) == "" {
+		name = filepath.Base(path)
+	}
+	return m.bridge.AuthSave(ctx, pluginapi.HostAuthSaveRequest{Name: name, JSON: updated})
+}
+
+// setAuthEmail persists the account email into an existing auth file. The
+// email is presentation data (the card shows it instead of a bare file
+// label); identity remains the key hash. An empty email clears the field so
+// a reverted account state cannot linger on the card.
+func (m *Manager) setAuthEmail(ctx context.Context, name, path, email string) error {
+	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+		return fmt.Errorf("credential file path unavailable")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var record map[string]any
+	if err := json.Unmarshal(raw, &record); err != nil || len(record) == 0 {
+		return fmt.Errorf("invalid credential file")
+	}
+	if email = strings.TrimSpace(email); email != "" {
+		record["email"] = email
+	} else {
+		delete(record, "email")
 	}
 	updated, err := json.Marshal(record)
 	if err != nil {
