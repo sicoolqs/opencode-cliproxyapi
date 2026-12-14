@@ -2220,7 +2220,7 @@ func TestExecutorZenModelUsesZenEndpoint(t *testing.T) {
 			body := execReqBody(tt.model, sourceFormatOpenAI, []byte(ccRequestBody), false)
 			raw, _ := m.HandleCall(pluginabi.MethodExecutorExecute, body)
 			var env struct {
-				OK    bool   `json:"ok"`
+				OK    bool                      `json:"ok"`
 				Error *struct{ Message string } `json:"error"`
 			}
 			_ = json.Unmarshal(raw, &env)
