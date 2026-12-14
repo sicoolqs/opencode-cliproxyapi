@@ -70,8 +70,8 @@ func routeFromString(s string) (Route, bool) {
 
 // ModelRecord is one routable normalized catalog entry (arch §7, FR-003).
 type ModelRecord struct {
-	PublicID    string
-	UpstreamID  string
+	PublicID   string
+	UpstreamID string
 	// Plan is the billing plan this record is served from. A model present in
 	// both catalogs yields two records that differ only here (and in their
 	// PublicID prefix); the executor uses Plan to pick endpoints and label the
