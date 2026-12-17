@@ -45,7 +45,7 @@ OpenCode Go 的模型分布在多种 API 协议上（OpenAI Chat Completions、A
 - **CLIProxyAPI**：`v8.1.18+`（插件声明 `SchemaVersion 12`；v8.1.18 之前宿主会拒绝加载，见「版本兼容」）
 - **Go 工具链**：Go 1.26.7+（C-shared 构建模式需要开启 CGO）
 
-> 本插件最后完成兼容性审计的 CLIProxyAPI 版本：`v8.1.22`（插件 ABI 1 / Schema 12，SDK pin 仍为 v8.1.18）。v8.1.22 将 SDK 的 `SchemaVersion` 升至 13，但新增能力（拦截器省略请求体）本插件未使用；宿主必须是 `v8.1.18` 或更高——CPA 会拒绝加载 schema 高于自身的插件，在旧宿主上表现为 `plugin schema version 12 is not supported` 且模型全部消失。
+> 本插件最后完成兼容性审计的 CLIProxyAPI 版本：`v8.1.29`（插件 ABI 1 / Schema 12，SDK pin 仍为 v8.1.18）。v8.1.29 将 SDK 的 `SchemaVersion` 升至 15（新增会话绑定顾问与结果通知两个可选能力），本插件未使用；宿主必须是 `v8.1.18` 或更高——CPA 会拒绝加载 schema 高于自身的插件，在旧宿主上表现为 `plugin schema version 12 is not supported` 且模型全部消失。
 
 ## 版本兼容
 
@@ -53,7 +53,7 @@ OpenCode Go 的模型分布在多种 API 协议上（OpenAI Chat Completions、A
 
 | 插件 | 宿主 | 结果 |
 |---|---|---|
-| Schema 12（1.0.3+） | ≥ v8.1.18（最后审计版本 v8.1.22） | 正常加载 |
+| Schema 12（1.0.3+） | ≥ v8.1.18（最后审计版本 v8.1.29） | 正常加载 |
 | Schema 12（1.0.3+） | ≤ v8.1.15 | ❌ 拒绝加载 |
 | Schema 11（≤ 1.0.2） | v8.1.18 | 正常加载（向后兼容） |
 
